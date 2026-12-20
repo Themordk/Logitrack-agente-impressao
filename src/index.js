@@ -116,11 +116,13 @@ const path = require('path');
 const { PASTA_DADOS, ARQUIVO_TOKEN_API, ARQUIVO_DESCOBERTA } = require('./paths');
 
 const ESPERA_DESATIVADO_MS = 5 * 60 * 1000;
+const BUSCA_PERIODICA_MS = 6 * 60 * 60 * 1000;
 
 let agent = null;
 let servidorApi = null;
 let tentativas = 0;
 let timerNovaTentativa = null;
+let timerBuscaPeriodica = null;
 let ativando = false;
 let reiniciando = false;
 
@@ -221,6 +223,12 @@ let geracao = 0;
 
 async function iniciarAgente() {
   clearTimeout(timerNovaTentativa);
+  // Repete a busca a cada 6 h para a lista no WMS acompanhar impressoras ligadas depois
+  // (também depois de ativar pelo aplicativo).
+  if (!timerBuscaPeriodica) {
+    timerBuscaPeriodica = setInterval(buscarImpressorasEmSegundoPlano, BUSCA_PERIODICA_MS);
+    if (timerBuscaPeriodica.unref) timerBuscaPeriodica.unref();
+  }
   const minhaGeracao = ++geracao;
 
   if (agent) {
@@ -268,6 +276,7 @@ function buscarImpressorasEmSegundoPlano() {
   procurarImpressoras({ rede: false })
     .then((r) => {
       liberarLeitura(ARQUIVO_DESCOBERTA);
+      if (agent) agent.registrarDescobertas(r).catch(() => {});
       const reais = r.impressoras.filter((i) => !i.virtual);
       logger.info(`Impressoras encontradas neste computador: ${reais.length}`);
       for (const i of reais) {
@@ -367,6 +376,7 @@ function acoesApi() {
           agent && agent.isRunning ? agent.recarregarConfiguracao({ forcar: true }).catch(() => {}) : null,
         ]);
         liberarLeitura(ARQUIVO_DESCOBERTA);
+        if (agent) agent.registrarDescobertas(r).catch(() => {});
         logger.info(`Busca de impressoras pelo aplicativo: ${r.impressoras.length} encontrada(s)${rede ? ', com busca na rede' : ''}`);
         return { ok: true, ...r };
       } catch (err) {

@@ -22,6 +22,11 @@
 - **Impressora nova sem reiniciar:** pedido para uma impressora que o agente ainda
   não conhece faz ele recarregar a lista do WMS; a recarga de 5 minutos também traz
   as impressoras.
+- **Impressoras encontradas no WMS:** cada busca (ao iniciar, a cada 6 horas e pelo
+  aplicativo) vai para `registrar_impressoras_descobertas`, que alimenta a aba
+  "Impressoras encontradas" de Configurações de Impressão. Sem conexão, a lista fica
+  guardada e vai quando o agente conectar; WMS sem a função = envio desligado até o
+  próximo início, sem afetar a impressão.
 - **Cadastrar impressora pelo aplicativo:** na lista de impressoras encontradas, Cadastrar leva a
   impressora ao WMS ligada a este agente (`POST /v1/impressoras/cadastrar` →
   `rpc_agente_cadastrar_impressora`), e Imprimir teste confere na hora. Com o WMS sem a função, o

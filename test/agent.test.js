@@ -189,3 +189,47 @@ test('Realtime de impressoras: canal só deste agente e recarga ao receber mudan
   respostas.obter_config_impressao = antes;
   await a.parar();
 });
+
+test('impressoras encontradas: guarda antes de conectar, envia só campos conhecidos e para se o WMS não tem a função', async () => {
+  const a = new Agente();
+  const busca = {
+    impressoras: [
+      { nome_sistema: 'zebra', driver: 'ZDesigner', porta: 'USB006', tipo_conexao: 'USB', linguagem_sugerida: 'EPL', etiqueta: true, virtual: false, status_windows: 'Normal', tenant_id: 'outro' },
+      { nome_sistema: null, tipo_conexao: 'REDE', endereco_ip: '192.168.1.90', porta_tcp: 9100 },
+    ],
+  };
+  chamadasRpc.length = 0;
+  let r = await a.registrarDescobertas(busca);
+  assert.strictEqual(r.codigo, 'AGENTE_PARADO');
+  assert.ok(!chamadasRpc.some((c) => c.nome === 'registrar_impressoras_descobertas'));
+
+  respostas.registrar_impressoras_descobertas = { success: true, registradas: 2 };
+  await a.iniciar();
+  await new Promise((res) => setImmediate(res));
+  const enviada = chamadasRpc.find((c) => c.nome === 'registrar_impressoras_descobertas');
+  assert.ok(enviada, 'a busca guardada deveria ir ao conectar');
+  assert.strictEqual(enviada.params.p_impressoras.length, 2);
+  assert.deepStrictEqual(Object.keys(enviada.params.p_impressoras[0]).sort(),
+    ['driver', 'etiqueta', 'linguagem_sugerida', 'nome_sistema', 'porta', 'tipo_conexao', 'virtual']);
+  assert.deepStrictEqual(enviada.params.p_impressoras[1], { tipo_conexao: 'REDE', endereco_ip: '192.168.1.90', porta_tcp: 9100 });
+  assert.strictEqual(a.descobertasPendentes, null);
+
+  falhasRpc.registrar_impressoras_descobertas = 'Could not find the function public.registrar_impressoras_descobertas in the schema cache';
+  r = await a.registrarDescobertas(busca);
+  assert.strictEqual(r.codigo, 'FUNCAO_INDISPONIVEL');
+  chamadasRpc.length = 0;
+  r = await a.registrarDescobertas(busca);
+  assert.strictEqual(r.codigo, 'FUNCAO_INDISPONIVEL');
+  assert.ok(!chamadasRpc.some((c) => c.nome === 'registrar_impressoras_descobertas'), 'não deve insistir sem a função');
+  delete falhasRpc.registrar_impressoras_descobertas;
+
+  const b = new Agente();
+  await b.iniciar();
+  falhasRpc.registrar_impressoras_descobertas = 'fetch failed';
+  r = await b.registrarDescobertas(busca);
+  assert.strictEqual(r.codigo, 'SEM_CONEXAO');
+  assert.strictEqual(b.descobertasPendentes, busca, 'sem conexão guarda para tentar depois');
+  delete falhasRpc.registrar_impressoras_descobertas;
+  await a.parar();
+  await b.parar();
+});

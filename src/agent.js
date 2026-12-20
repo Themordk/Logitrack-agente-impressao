@@ -64,6 +64,8 @@ class LogiTrackPrintAgent {
     this.templatesChannel = null;         // Canal Realtime para etiqueta_template
     this.impressorasChannel = null;       // Canal Realtime para impressora (deste agente)
     this.templatesReloadTimer = null;     // Timer de recarga periódica de templates
+    this.descobertasPendentes = null;     // Última busca ainda não enviada ao WMS
+    this.descobertasIndisponivel = false; // WMS sem registrar_impressoras_descobertas
     this.stats = {
       jobsProcessados: 0,
       jobsImpressos: 0,
@@ -120,6 +122,7 @@ class LogiTrackPrintAgent {
       this.iniciarReloadPeriodicoTemplates();
 
       estado.definirFase('conectado');
+      if (this.descobertasPendentes) this.registrarDescobertas(this.descobertasPendentes).catch(() => {});
 
       logger.info('═══════════════════════════════════════════════════');
       logger.info('  Agent iniciado e aguardando jobs de impressão');
@@ -397,6 +400,53 @@ class LogiTrackPrintAgent {
     logger.info(`Impressora cadastrada no WMS pelo aplicativo: ${r.impressora?.nome} (${r.impressora?.codigo})`);
     await this.recarregarConfiguracao({ forcar: true });
     return { ok: true, mensagem: r.mensagem || 'Impressora cadastrada no WMS.', impressora: r.impressora };
+  }
+
+  /**
+   * Envia ao WMS as impressoras encontradas na última busca (aba "Impressoras
+   * encontradas" de Configurações de Impressão). Não bloqueia nada: sem conexão
+   * guarda para o próximo início; WMS sem a função = ignora até reiniciar.
+   */
+  async registrarDescobertas(resultado) {
+    const CAMPOS = ['nome_sistema', 'driver', 'porta', 'tipo_conexao', 'endereco_ip', 'porta_tcp', 'linguagem_sugerida',
+      'compartilhada', 'virtual', 'etiqueta', 'nome_permitido', 'observacao'];
+    const lista = (resultado?.impressoras || []).slice(0, 300).map((i) => {
+      const item = {};
+      for (const c of CAMPOS) {
+        const v = i[c];
+        if (v === undefined || v === null) continue;
+        if (typeof v === 'string') item[c] = v.slice(0, 300);
+        else if (typeof v === 'number' || typeof v === 'boolean') item[c] = v;
+      }
+      return item;
+    });
+
+    if (this.descobertasIndisponivel) return { ok: false, codigo: 'FUNCAO_INDISPONIVEL' };
+    if (!this.isRunning) {
+      this.descobertasPendentes = resultado;
+      return { ok: false, codigo: 'AGENTE_PARADO' };
+    }
+
+    try {
+      const r = await callRpc('registrar_impressoras_descobertas', { p_agent_id: config.agentId, p_impressoras: lista });
+      this.descobertasPendentes = null;
+      if (!r || !r.success) {
+        logger.warn(`WMS recusou a lista de impressoras encontradas: ${r?.codigo || 'RECUSADO'}`);
+        return { ok: false, codigo: r?.codigo || 'RECUSADO' };
+      }
+      logger.debug(`Impressoras encontradas enviadas ao WMS: ${r.registradas}`);
+      return { ok: true, registradas: r.registradas };
+    } catch (err) {
+      if (/Could not find the function|PGRST202/i.test(err.message || '')) {
+        this.descobertasIndisponivel = true;
+        this.descobertasPendentes = null;
+        logger.info('O WMS ainda não recebe a lista de impressoras encontradas; o envio fica desligado até o próximo início.');
+        return { ok: false, codigo: 'FUNCAO_INDISPONIVEL' };
+      }
+      this.descobertasPendentes = resultado;
+      logger.warn(`Não foi possível enviar as impressoras encontradas ao WMS: ${err.message}`);
+      return { ok: false, codigo: 'SEM_CONEXAO' };
+    }
   }
 
   /**

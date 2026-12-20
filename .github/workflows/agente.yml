@@ -194,16 +194,10 @@ jobs:
           npm ci
           npm run build:win
 
-      - name: Obter o NSSM
+      - name: Obter o NSSM e copiar o serviço
         shell: pwsh
         run: |
-          choco install nssm --no-progress -y | Out-Null
-          $nssm = Get-ChildItem 'C:\ProgramData\chocolatey\lib\nssm' -Recurse -Filter nssm.exe |
-            Where-Object { $_.FullName -match 'win64' } | Select-Object -First 1
-          if (-not $nssm) { throw 'nssm.exe (64 bits) não encontrado no pacote' }
-          & $nssm.FullName version
-          Write-Host "sha256 nssm.exe: $((Get-FileHash $nssm.FullName -Algorithm SHA256).Hash)"
-          Copy-Item $nssm.FullName app/src-tauri/recursos/nssm.exe
+          ./.github/scripts/obter-nssm.ps1
           Copy-Item dist/LogiTrackPrintAgent.exe app/src-tauri/recursos/LogiTrackPrintAgent.exe
 
       - uses: dtolnay/rust-toolchain@stable

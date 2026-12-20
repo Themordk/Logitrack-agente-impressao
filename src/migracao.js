@@ -49,7 +49,7 @@ function pastaDoServicoRegistrado() {
 
   for (const [chave, valor] of consultas) {
     try {
-      const saida = execFileSync('reg', ['query', chave, '/v', valor], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+      const saida = execFileSync('reg', ['query', chave, '/v', valor], { encoding: 'utf8', windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
       const caminho = extrairCaminhoDoRegistro(saida, valor);
       if (caminho && !/nssm\.exe$/i.test(caminho)) {
         return path.dirname(caminho);

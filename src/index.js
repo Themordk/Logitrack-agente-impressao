@@ -19,7 +19,7 @@
  *     --descobrir [--rede] [--json]     lista as impressoras deste computador
  *     --imprimir-teste --impressora=NOME [--linguagem=EPL] [--json]
  *     --migrar [--de=PASTA] [--json]    importa a configuração antiga
- *     --trocar-chave --key=UUID [--json]  ativa com outra chave (administrador)
+ *     --trocar-chave --key=UUID [--json] [--resultado=ARQUIVO]  ativa com outra chave (administrador)
  *     --reset                           remove a configuração
  *     --install-service / --uninstall-service
  */
@@ -47,6 +47,9 @@ const FLAG_MIGRAR = tem('--migrar');
 const FLAG_JSON = tem('--json');
 const FLAG_KEY = valor('--key=');
 const PASTA_MIGRACAO = valor('--de=');
+// Arquivo onde gravar a resposta em JSON (troca de chave feita pelo aplicativo
+// com permissão de administrador, que não consegue ler a saída do processo).
+const ARQUIVO_RESULTADO = valor('--resultado=');
 
 const TERMINAL = Boolean(process.stdin.isTTY && process.stdout.isTTY);
 // Há uma janela de console (mesmo que a entrada não seja interativa)
@@ -56,6 +59,15 @@ const DUPLO_CLIQUE = CONSOLE && args.length === 0;
 
 function imprimirJson(objeto) {
   process.stdout.write(`${JSON.stringify(objeto, null, 2)}\n`);
+}
+
+function gravarResultado(objeto) {
+  if (!ARQUIVO_RESULTADO) return;
+  try {
+    fs.writeFileSync(ARQUIVO_RESULTADO, JSON.stringify(objeto), 'utf8');
+  } catch (_) {
+    // o aplicativo trata a falta do arquivo como erro desconhecido
+  }
 }
 
 // ============================================================
@@ -426,6 +438,7 @@ async function ativarPeloTerminal() {
 async function executarTrocaDeChave() {
   if (!FLAG_KEY) {
     const saida = { ok: false, codigo: 'FORMATO_INVALIDO', mensagem: mensagemAtivacao('FORMATO_INVALIDO') };
+    gravarResultado(saida);
     FLAG_JSON ? imprimirJson(saida) : console.error(`\n  ${saida.mensagem}\n`);
     return 1;
   }
@@ -433,6 +446,7 @@ async function executarTrocaDeChave() {
   const r = await ativarAgent(FLAG_KEY);
   if (!r.success) {
     const saida = { ok: false, codigo: r.code, mensagem: mensagemAtivacao(r.code, r.error) };
+    gravarResultado(saida);
     FLAG_JSON ? imprimirJson(saida) : console.error(`\n  ${saida.mensagem}\n`);
     return 1;
   }
@@ -444,6 +458,7 @@ async function executarTrocaDeChave() {
     agente: { id: r.agent?.id, nome: r.agent?.nome, impressorasCadastradas: r.agent?.impressoras?.length || 0 },
     servicoRecarregado: servicoAvisado,
   };
+  gravarResultado(saida);
   FLAG_JSON ? imprimirJson(saida) : console.log(`\n  Chave trocada. Agente: ${saida.agente.nome || saida.agente.id}.${servicoAvisado ? ' O serviço já está usando a nova chave.' : ' Reinicie o serviço para usar a nova chave.'}\n`);
   return 0;
 }
@@ -673,6 +688,7 @@ function exibirAjuda() {
     --key=UUID                Ativa com a chave informada e inicia
     --activate, -a            Força nova ativação no terminal
     --trocar-chave --key=UUID Troca a chave e avisa o serviço (administrador)
+      [--resultado=ARQUIVO]   grava a resposta em JSON nesse arquivo
     --descobrir [--rede]      Lista as impressoras deste computador
     --imprimir-teste --impressora=NOME [--linguagem=ZPL|EPL|TSPL]
                               Imprime a etiqueta de teste sem passar pelo WMS

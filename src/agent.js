@@ -641,6 +641,8 @@ class LogiTrackPrintAgent {
       codigo: imp.codigo,
       tipo_conexao: imp.tipo_conexao,
       endereco: imp.tipo_conexao === 'REDE' ? `${imp.endereco_ip}:${imp.porta || 9100}` : (imp.nome_sistema || null),
+      nome_sistema: imp.nome_sistema || null,
+      endereco_ip: imp.endereco_ip || null,
       linguagem: imp.linguagem,
       status: porId[imp.id] || 'DESCONHECIDO',
     })));

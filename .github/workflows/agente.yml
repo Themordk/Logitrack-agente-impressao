@@ -19,8 +19,8 @@ jobs:
     name: Testes (Linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -32,8 +32,8 @@ jobs:
     needs: testes-linux
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -89,7 +89,7 @@ jobs:
           "$hash  LogiTrackPrintAgent.exe" | Out-File -Encoding ascii dist\LogiTrackPrintAgent.exe.sha256
           "sha256: $hash" >> $env:GITHUB_STEP_SUMMARY
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: LogiTrackPrintAgent-${{ github.sha }}
           path: |
@@ -104,14 +104,14 @@ jobs:
     needs: testes-linux
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
       - run: npm ci
       - run: npm run build:win
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: exe-compilado-no-linux
           path: dist/LogiTrackPrintAgent.exe
@@ -122,8 +122,8 @@ jobs:
     needs: exe-compilado-no-linux
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
         with:
           name: exe-compilado-no-linux
           path: dist
@@ -156,3 +156,92 @@ jobs:
       - name: Imprimir de verdade com o executável (porta em arquivo)
         shell: pwsh
         run: ./.github/scripts/teste-impressao.ps1 -Exe ./dist/LogiTrackPrintAgent.exe
+
+  aplicativo-testes:
+    name: Aplicativo — telas (Linux)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm test
+      - run: npx vite build
+
+  instalador:
+    name: Instalador (Windows)
+    needs: [windows, aplicativo-testes]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            app/package-lock.json
+
+      - name: Compilar o serviço
+        run: |
+          npm ci
+          npm run build:win
+
+      - name: Obter o NSSM
+        shell: pwsh
+        run: |
+          choco install nssm --no-progress -y | Out-Null
+          $nssm = Get-ChildItem 'C:\ProgramData\chocolatey\lib\nssm' -Recurse -Filter nssm.exe |
+            Where-Object { $_.FullName -match 'win64' } | Select-Object -First 1
+          if (-not $nssm) { throw 'nssm.exe (64 bits) não encontrado no pacote' }
+          & $nssm.FullName version
+          Write-Host "sha256 nssm.exe: $((Get-FileHash $nssm.FullName -Algorithm SHA256).Hash)"
+          Copy-Item $nssm.FullName app/src-tauri/recursos/nssm.exe
+          Copy-Item dist/LogiTrackPrintAgent.exe app/src-tauri/recursos/LogiTrackPrintAgent.exe
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+
+      - name: Testes do aplicativo (Rust no Windows)
+        working-directory: app/src-tauri
+        run: cargo test
+
+      - name: Compilar o aplicativo e o instalador
+        working-directory: app
+        run: |
+          npm ci
+          npx tauri build
+
+      - name: Nome e sha256 do instalador
+        id: setup
+        shell: pwsh
+        run: |
+          $versao = (Get-Content app/src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $gerado = Get-ChildItem app/src-tauri/target/release/bundle/nsis -Filter *-setup.exe | Select-Object -First 1
+          New-Item -ItemType Directory -Force saida | Out-Null
+          $nome = "CORE-LogiTrack-Agente-Impressao-Setup-$versao.exe"
+          Copy-Item $gerado.FullName "saida/$nome"
+          $hash = (Get-FileHash "saida/$nome" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $nome" | Out-File -Encoding ascii "saida/$nome.sha256"
+          Write-Host "$nome · $([math]::Round((Get-Item "saida/$nome").Length / 1MB, 1)) MB · sha256 $hash"
+          "arquivo=saida/$nome" >> $env:GITHUB_OUTPUT
+
+      - name: Instalar, atualizar e desinstalar (modo silencioso)
+        shell: pwsh
+        run: ./.github/scripts/teste-instalador.ps1 -Setup ${{ steps.setup.outputs.arquivo }}
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: instalador-${{ github.sha }}
+          path: saida/
+          if-no-files-found: error
+

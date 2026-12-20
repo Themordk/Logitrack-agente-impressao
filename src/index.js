@@ -381,6 +381,13 @@ function acoesApi() {
       return agent.imprimirTeste(impressoraId);
     },
 
+    async cadastrarImpressora(dados) {
+      if (!agent || !agent.isRunning) {
+        return { ok: false, status: 409, codigo: 'AGENTE_PARADO', mensagem: 'O agente não está conectado ao WMS. Espere conectar e tente de novo.' };
+      }
+      return agent.cadastrarImpressora(dados);
+    },
+
     async recarregar() {
       if (reiniciando) {
         return { ok: false, status: 409, codigo: 'EM_ANDAMENTO', mensagem: 'O agente já está reiniciando.' };

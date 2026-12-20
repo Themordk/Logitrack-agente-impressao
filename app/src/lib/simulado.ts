@@ -2,7 +2,7 @@
  * Dados simulados para ver as telas no navegador (npm run dev), sem o
  * aplicativo nem o serviço. Nunca roda dentro do aplicativo instalado.
  */
-import type { Descoberta, RespostaAcao, StatusAgente, StatusGeral } from './tipos';
+import type { DadosCadastro, Descoberta, ImpressoraWms, RespostaAcao, StatusAgente, StatusGeral } from './tipos';
 
 const cenario = typeof window !== 'undefined'
   ? new URLSearchParams(window.location.search).get('cenario') || 'painel'
@@ -12,6 +12,7 @@ const agora = Date.now();
 const haMin = (m: number) => new Date(agora - m * 60000).toISOString();
 
 let ativado = cenario !== 'ativacao';
+const cadastradasAqui: ImpressoraWms[] = [];
 
 const descoberta: Descoberta = {
   quando: haMin(1),
@@ -42,6 +43,7 @@ function agente(): StatusAgente {
     impressoras: ativado ? [
       { id: 'i1', nome: 'ilha-rec', codigo: 'ilha-rec', tipo_conexao: 'USB', endereco: 'ilha-rec', nome_sistema: 'ilha-rec', endereco_ip: null, linguagem: 'ZPL', status: 'ONLINE' },
       { id: 'i2', nome: 'Argox Expedição', codigo: 'EXP', tipo_conexao: 'REDE', endereco: '192.168.0.50:9100', nome_sistema: null, endereco_ip: '192.168.0.50', linguagem: 'EPL', status: cenario === 'painel' ? 'OFFLINE' : 'ONLINE' },
+      ...cadastradasAqui,
     ] : [],
     ultimasImpressoes: ativado ? [
       { quando: haMin(2), jobId: 'a', impressora: 'ilha-rec', tipo: 'volume', status: 'impressa', mensagem: null },
@@ -83,6 +85,17 @@ export async function chamar<T>(comando: string, args?: Record<string, unknown>)
     }
     case 'procurar_impressoras': r = { ok: true, ...descoberta, quando: new Date().toISOString(), rede: { pesquisada: Boolean(args?.rede), encontrados: args?.rede ? 1 : 0 } }; break;
     case 'impressoras_descobertas': r = descoberta; break;
+    case 'cadastrar_impressora': {
+      const d = args?.dados as DadosCadastro;
+      if (d.nome_sistema === 'zebra' && cadastradasAqui.some((c) => c.nome_sistema === 'zebra')) {
+        r = { ok: false, codigo: 'IMPRESSORA_JA_CADASTRADA', mensagem: 'Esta impressora já está cadastrada no WMS como zebra.' };
+        break;
+      }
+      const codigo = d.nome.toUpperCase().replace(/[^A-Z0-9]+/g, '-');
+      cadastradasAqui.push({ id: `nova-${cadastradasAqui.length}`, nome: d.nome, codigo, tipo_conexao: d.tipo_conexao, endereco: d.tipo_conexao === 'REDE' ? `${d.endereco_ip}:${d.porta}` : d.nome_sistema ?? null, nome_sistema: d.nome_sistema ?? null, endereco_ip: d.endereco_ip ?? null, linguagem: d.linguagem, status: 'ONLINE' });
+      r = { ok: true, mensagem: `Impressora ${d.nome} cadastrada no WMS.`, impressora: { id: 'x', nome: d.nome, codigo } };
+      break;
+    }
     case 'imprimir_teste': r = { ok: true, mensagem: 'Etiqueta de teste enviada.' }; break;
     case 'trocar_chave': r = { ok: false, codigo: 'CANCELADO', mensagem: 'A troca foi cancelada na permissão do Windows.' }; break;
     case 'iniciar_servico': r = { ok: true, mensagem: 'Serviço iniciado.' }; break;

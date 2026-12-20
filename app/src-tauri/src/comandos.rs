@@ -78,6 +78,19 @@ pub async fn imprimir_teste(impressora_id: String) -> Value {
     em_segundo_plano(move || acao(servico::post("/v1/impressoras/teste", json!({ "impressoraId": impressora_id }), Duration::from_secs(40)))).await
 }
 
+/// Cadastra no WMS uma impressora encontrada (o serviço chama a função do
+/// banco com a sessão do agente; as regras ficam lá).
+#[tauri::command]
+pub async fn cadastrar_impressora(dados: Value) -> Value {
+    em_segundo_plano(move || {
+        if !dados.is_object() {
+            return json!({ "ok": false, "codigo": "PEDIDO_INVALIDO", "mensagem": "Dados da impressora inválidos." });
+        }
+        acao(servico::post("/v1/impressoras/cadastrar", dados, Duration::from_secs(40)))
+    })
+    .await
+}
+
 /// 8-4-4-4-12 caracteres hexadecimais.
 pub fn chave_valida(chave: &str) -> bool {
     let partes: Vec<&str> = chave.split('-').collect();

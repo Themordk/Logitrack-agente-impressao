@@ -341,6 +341,50 @@ class LogiTrackPrintAgent {
   }
 
   /**
+   * Cadastra no WMS uma impressora encontrada neste computador, ligada a
+   * este agente (rpc_agente_cadastrar_impressora). As regras ficam no
+   * banco; aqui só passa os campos conhecidos e recarrega a lista.
+   */
+  async cadastrarImpressora(dados = {}) {
+    const CAMPOS = ['nome', 'codigo', 'nome_sistema', 'tipo_conexao', 'endereco_ip', 'porta', 'linguagem', 'largura_mm', 'altura_mm', 'dpi', 'setor_uso'];
+    const p_dados = {};
+    for (const c of CAMPOS) {
+      const v = dados[c];
+      if (v === undefined || v === null) continue;
+      if (typeof v === 'string' || typeof v === 'number') p_dados[c] = typeof v === 'string' ? v.slice(0, 200) : v;
+    }
+
+    let r;
+    try {
+      r = await callRpc('rpc_agente_cadastrar_impressora', { p_agent_id: config.agentId, p_dados });
+    } catch (err) {
+      if (/Could not find the function|PGRST202/i.test(err.message || '')) {
+        return {
+          ok: false, status: 501, codigo: 'FUNCAO_INDISPONIVEL',
+          mensagem: 'O WMS ainda não aceita cadastro pelo agente. Cadastre a impressora no WMS, em Configurações de Impressão.',
+        };
+      }
+      return { ok: false, status: 503, codigo: 'SEM_CONEXAO', mensagem: 'Não foi possível falar com o WMS. Confira a internet deste computador e tente de novo.' };
+    }
+
+    if (!r || !r.success) {
+      const codigo = r?.codigo || 'RECUSADO';
+      logger.warn(`Cadastro de impressora recusado pelo WMS: ${codigo}`);
+      return {
+        ok: false,
+        status: codigo === 'IMPRESSORA_JA_CADASTRADA' ? 409 : codigo === 'AGENT_NAO_AUTORIZADO' ? 403 : 400,
+        codigo,
+        mensagem: r?.mensagem || r?.error || 'O WMS recusou o cadastro.',
+        impressora: r?.impressora,
+      };
+    }
+
+    logger.info(`Impressora cadastrada no WMS pelo aplicativo: ${r.impressora?.nome} (${r.impressora?.codigo})`);
+    await this.recarregarConfiguracao({ forcar: true });
+    return { ok: true, mensagem: r.mensagem || 'Impressora cadastrada no WMS.', impressora: r.impressora };
+  }
+
+  /**
    * Processa um único job: renderiza template e envia para impressora.
    */
   async processarJob(job) {

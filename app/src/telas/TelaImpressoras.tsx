@@ -4,8 +4,10 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { EmptyState, StatusPill } from '@/components/ds';
 import { agente } from '@/lib/agente';
-import { conexaoEncontrada, horaOuData, ordenarEncontradas, situacaoEncontrada } from '@/lib/formato';
-import type { Descoberta, Indicador, ImpressoraWms } from '@/lib/tipos';
+import { cadastradaCorrespondente, conexaoEncontrada, horaOuData, ordenarEncontradas, situacaoEncontrada } from '@/lib/formato';
+import type { Descoberta, Indicador, ImpressoraEncontrada, ImpressoraWms } from '@/lib/tipos';
+import { CadastroImpressoraDialog } from '@/components/CadastroImpressoraDialog';
+import type { AvisoDados } from '@/components/Aviso';
 import { cn } from '@/lib/utils';
 import { IndicadorPill } from '@/components/IndicadorPill';
 
@@ -15,7 +17,12 @@ interface Props {
   computador: string;
   indicador: Indicador;
   cadastradas: ImpressoraWms[];
+  /** O agente está conectado ao WMS (cadastrar e imprimir teste dependem disso). */
+  conectado: boolean;
   aoConcluir: () => void;
+  /** A lista de impressoras do agente mudou: ler o estado de novo. */
+  aoAtualizar: () => void;
+  avisar: (a: AvisoDados) => void;
 }
 
 /**
@@ -23,7 +30,22 @@ interface Props {
  * conhece, com a linguagem sugerida e se já estão cadastradas no WMS.
  * Também abre pelo painel (Procurar impressoras).
  */
-export function TelaImpressoras({ modo, nomeAgente, computador, indicador, cadastradas, aoConcluir }: Props) {
+export function TelaImpressoras({ modo, nomeAgente, computador, indicador, cadastradas, conectado, aoConcluir, aoAtualizar, avisar }: Props) {
+  const [cadastrando, setCadastrando] = useState<ImpressoraEncontrada | null>(null);
+  const [testando, setTestando] = useState<string | null>(null);
+
+  async function imprimirTeste(c: ImpressoraWms) {
+    setTestando(c.id);
+    try {
+      const r = await agente.imprimirTeste(c.id);
+      avisar(r.ok ? { tom: 'success', texto: `Etiqueta de teste enviada para ${c.nome}.` } : { tom: 'danger', texto: r.mensagem || `Não foi possível imprimir em ${c.nome}.` });
+    } catch (e) {
+      avisar({ tom: 'danger', texto: e instanceof Error ? e.message : 'Não foi possível falar com o serviço de impressão.' });
+    } finally {
+      setTestando(null);
+    }
+  }
+
   const [descoberta, setDescoberta] = useState<Descoberta | null>(null);
   const [procurando, setProcurando] = useState(false);
   const [rede, setRede] = useState(false);
@@ -92,22 +114,24 @@ export function TelaImpressoras({ modo, nomeAgente, computador, indicador, cadas
           <table className="w-full table-fixed text-body-sm">
             <thead>
               <tr className="border-b border-border text-left text-caption font-medium text-muted-foreground">
-                <th className="w-[38%] px-3 py-2 font-medium">Nome no Windows</th>
-                <th className="w-[26%] px-3 py-2 font-medium">Conexão</th>
-                <th className="w-[14%] px-3 py-2 font-medium">Linguagem</th>
-                <th className="w-[22%] px-3 py-2 font-medium">Situação</th>
+                <th className="w-[31%] px-3 py-2 font-medium">Nome no Windows</th>
+                <th className="w-[21%] px-3 py-2 font-medium">Conexão</th>
+                <th className="w-[12%] px-3 py-2 font-medium">Linguagem</th>
+                <th className="w-[19%] px-3 py-2 font-medium">Situação</th>
+                <th className="w-[17%] px-3 py-2 font-medium"><span className="sr-only">Ação</span></th>
               </tr>
             </thead>
             <tbody>
               {!descoberta && procurando && [0, 1, 2].map((n) => (
                 <tr key={n} className="border-b border-border last:border-0">
-                  {[0, 1, 2, 3].map((c) => (
+                  {[0, 1, 2, 3, 4].map((c) => (
                     <td key={c} className="px-3 py-3"><div className="h-4 w-3/4 rounded-md bg-muted" /></td>
                   ))}
                 </tr>
               ))}
               {lista.map((i) => {
                 const s = situacaoEncontrada(i, cadastradas);
+                const cadastrada = cadastradaCorrespondente(i, cadastradas);
                 const nota = i.observacao && !/Confirme a linguagem|Impressora virtual|Não parece impressora/.test(i.observacao) ? i.observacao : null;
                 return (
                   <tr key={`${i.nome_sistema}-${i.porta}`} className="border-b border-border last:border-0">
@@ -127,6 +151,20 @@ export function TelaImpressoras({ modo, nomeAgente, computador, indicador, cadas
                         : <span className="text-muted-foreground" title="Confirme no cadastro: ZPL, EPL ou TSPL">Confirmar</span>}
                     </td>
                     <td className="px-3 py-2 align-top"><StatusPill tone={s.tom}>{s.rotulo}</StatusPill></td>
+                    <td className="px-3 py-1 text-right align-top">
+                      {s.rotulo === 'Nova' && (
+                        <Button size="sm" variant="outline" onClick={() => setCadastrando(i)} disabled={!conectado}
+                          title={conectado ? undefined : 'Disponível quando o agente estiver conectado ao WMS'}>
+                          Cadastrar
+                        </Button>
+                      )}
+                      {cadastrada && (
+                        <Button size="sm" variant="ghost" onClick={() => imprimirTeste(cadastrada)} disabled={!conectado || testando !== null}>
+                          {testando === cadastrada.id && <Loader2 className="animate-spin" aria-hidden="true" />}
+                          Imprimir teste
+                        </Button>
+                      )}
+                    </td>
                   </tr>
                 );
               })}
@@ -153,11 +191,23 @@ export function TelaImpressoras({ modo, nomeAgente, computador, indicador, cadas
           )}
           <p className="text-caption text-muted-foreground">
             {novas > 0
-              ? 'Cadastre as impressoras novas no WMS, em Configurações de Impressão › Impressoras, com o nome no Windows mostrado aqui. Depois, o agente começa a usá-las sozinho.'
+              ? 'Use Cadastrar para levar a impressora ao WMS, ligada a este agente. Depois, confira com Imprimir teste.'
               : 'As impressoras de etiqueta deste computador já estão cadastradas no WMS ou não precisam de cadastro.'}
           </p>
         </div>
       </main>
+
+      {cadastrando && (
+        <CadastroImpressoraDialog
+          impressora={cadastrando}
+          aoFechar={() => setCadastrando(null)}
+          aoConcluir={(mensagem) => {
+            setCadastrando(null);
+            avisar({ tom: 'success', texto: mensagem });
+            aoAtualizar();
+          }}
+        />
+      )}
 
       <footer className="flex justify-end gap-2 border-t border-border px-8 py-4">
         <Button variant="outline" onClick={() => procurar(rede)} disabled={procurando}>Procurar de novo</Button>

@@ -72,14 +72,20 @@ export default function App() {
 
   if (vista === 'impressoras_primeiro_acesso' || vista === 'impressoras') {
     return (
-      <TelaImpressoras
-        modo={vista === 'impressoras' ? 'painel' : 'primeiro_acesso'}
-        nomeAgente={a.agente?.nome || nomeAtivado}
-        computador={a.computador}
-        indicador={status.indicador}
-        cadastradas={a.impressoras}
-        aoConcluir={() => setVista('auto')}
-      />
+      <>
+        <TelaImpressoras
+          modo={vista === 'impressoras' ? 'painel' : 'primeiro_acesso'}
+          nomeAgente={a.agente?.nome || nomeAtivado}
+          computador={a.computador}
+          indicador={status.indicador}
+          cadastradas={a.impressoras}
+          conectado={a.fase === 'conectado'}
+          aoConcluir={() => setVista('auto')}
+          aoAtualizar={atualizar}
+          avisar={setAviso}
+        />
+        <Aviso aviso={aviso} aoFechar={fecharAviso} />
+      </>
     );
   }
 

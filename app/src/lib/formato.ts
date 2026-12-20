@@ -72,16 +72,20 @@ const normalizar = (s: string | null | undefined) => (s || '').trim().toLowerCas
  * do WMS deste agente: já cadastrada, nova ou ignorada (virtual / não é de
  * etiqueta).
  */
-export function situacaoEncontrada(
-  i: ImpressoraEncontrada,
-  cadastradas: ImpressoraWms[],
-): { tom: Tone; rotulo: string; ignorada: boolean } {
-  const jaCadastrada = cadastradas.some((c) => {
+/** A impressora do WMS que corresponde a esta encontrada no Windows, se houver. */
+export function cadastradaCorrespondente(i: ImpressoraEncontrada, cadastradas: ImpressoraWms[]): ImpressoraWms | undefined {
+  return cadastradas.find((c) => {
     if (i.tipo_conexao === 'REDE' && i.endereco_ip && c.endereco_ip && c.endereco_ip.trim() === i.endereco_ip) return true;
     const nome = normalizar(i.nome_sistema);
     return nome !== '' && (normalizar(c.nome_sistema) === nome || normalizar(c.endereco) === nome);
   });
-  if (jaCadastrada) return { tom: 'success', rotulo: 'Já cadastrada', ignorada: false };
+}
+
+export function situacaoEncontrada(
+  i: ImpressoraEncontrada,
+  cadastradas: ImpressoraWms[],
+): { tom: Tone; rotulo: string; ignorada: boolean } {
+  if (cadastradaCorrespondente(i, cadastradas)) return { tom: 'success', rotulo: 'Já cadastrada', ignorada: false };
   if (i.virtual) return { tom: 'neutral', rotulo: 'Ignorada', ignorada: true };
   if (i.etiqueta === false) return { tom: 'neutral', rotulo: 'Não é de etiqueta', ignorada: true };
   if (!i.nome_permitido) return { tom: 'danger', rotulo: 'Nome inválido', ignorada: false };
@@ -103,3 +107,8 @@ export function limparChave(texto: string): string {
 }
 
 export const FORMATO_CHAVE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** Nome sugerido no WMS para uma impressora encontrada. */
+export function nomeSugerido(i: ImpressoraEncontrada): string {
+  return (i.nome_sistema || (i.endereco_ip ? `Impressora ${i.endereco_ip}` : 'Impressora')).slice(0, 80);
+}

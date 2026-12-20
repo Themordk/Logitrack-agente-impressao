@@ -11,7 +11,7 @@
  */
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { Descoberta, RespostaAcao, StatusGeral } from './tipos';
+import type { DadosCadastro, Descoberta, RespostaAcao, StatusGeral } from './tipos';
 import * as simulado from './simulado';
 
 export const noAplicativo = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -27,6 +27,7 @@ export const agente = {
   procurar: (rede: boolean) => chamar<RespostaAcao & Partial<Descoberta>>('procurar_impressoras', { rede }),
   descobertas: () => chamar<Descoberta>('impressoras_descobertas'),
   imprimirTeste: (impressoraId: string) => chamar<RespostaAcao>('imprimir_teste', { impressoraId }),
+  cadastrarImpressora: (dados: DadosCadastro) => chamar<RespostaAcao & { impressora?: { id: string; nome: string; codigo: string } }>('cadastrar_impressora', { dados }),
   trocarChave: (chave: string) => chamar<RespostaAcao>('trocar_chave', { chave }),
   iniciarServico: () => chamar<RespostaAcao>('iniciar_servico'),
   abrirLogs: () => chamar<void>('abrir_pasta_logs'),

@@ -20,7 +20,7 @@ export function Aviso({ aviso, aoFechar }: { aviso: AvisoDados | null; aoFechar:
   return (
     <div
       role="status"
-      className="fixed bottom-4 right-4 z-50 flex max-w-sm items-start gap-3 rounded-lg border border-border bg-card px-4 py-3 shadow-overlay"
+      className="fixed bottom-20 right-4 z-50 flex max-w-sm items-start gap-3 rounded-lg border border-border bg-card px-4 py-3 shadow-overlay"
     >
       <p className={cn('text-body-sm', aviso.tom === 'danger' ? toneText.danger : 'text-foreground')}>{aviso.texto}</p>
       <button

@@ -22,6 +22,10 @@
 - **Impressora nova sem reiniciar:** pedido para uma impressora que o agente ainda
   não conhece faz ele recarregar a lista do WMS; a recarga de 5 minutos também traz
   as impressoras.
+- **Cadastrar impressora pelo aplicativo:** na lista de impressoras encontradas, Cadastrar leva a
+  impressora ao WMS ligada a este agente (`POST /v1/impressoras/cadastrar` →
+  `rpc_agente_cadastrar_impressora`), e Imprimir teste confere na hora. Com o WMS sem a função, o
+  aplicativo orienta a cadastrar em Configurações de Impressão.
 - **`--imprimir-teste --impressora=NOME [--linguagem=EPL]`** imprime a etiqueta de
   teste direto no Windows, sem o WMS.
 

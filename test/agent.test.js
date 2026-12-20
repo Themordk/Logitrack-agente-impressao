@@ -17,6 +17,8 @@ const respostas = {
   buscar_jobs_pendentes: { success: true, jobs: [] },
 };
 let atrasoInit = 0;
+const chamadasRpc = [];
+const falhasRpc = {};
 const clientesFechados = [];
 const enviados = [];
 
@@ -32,7 +34,11 @@ simular('../src/supabase', {
     return { nome: `cliente-${Date.now()}`, channel: canal, removeChannel() {} };
   },
   encerrarSupabase: async (cliente) => { clientesFechados.push(cliente); },
-  callRpc: async (nome) => respostas[nome] || { success: true },
+  callRpc: async (nome, params) => {
+    chamadasRpc.push({ nome, params });
+    if (falhasRpc[nome]) throw new Error(falhasRpc[nome]);
+    return respostas[nome] || { success: true };
+  },
   getClient: () => null,
 });
 simular('../src/printer', {
@@ -109,5 +115,35 @@ test('impressora cadastrada depois do início: recarrega e imprime', async () =>
   const r = await a.processarJob({ id: 'job-1', impressora_id: 'imp-nova', template_id: 'tpl', dados: {}, tentativa: 1 });
   assert.notStrictEqual(r.erro_mensagem, 'Impressora não encontrada na configuração do agent');
   assert.ok(a.impressorasMap['imp-nova'], 'a impressora nova deveria estar no mapa');
+  await a.parar();
+});
+
+test('cadastra impressora no WMS só com os campos conhecidos e recarrega a lista', async () => {
+  const a = new Agente();
+  await a.iniciar();
+  const antes = respostas.obter_config_impressao;
+  respostas.rpc_agente_cadastrar_impressora = { success: true, mensagem: 'Impressora zebra cadastrada no WMS.', impressora: { id: 'imp-cad', nome: 'zebra', codigo: 'ZEBRA' } };
+  respostas.obter_config_impressao = { ...antes, impressoras: [...antes.impressoras, { id: 'imp-cad', nome: 'zebra', tipo_conexao: 'USB', nome_sistema: 'zebra', linguagem: 'EPL' }] };
+  chamadasRpc.length = 0;
+  const r = await a.cadastrarImpressora({ nome: 'zebra', nome_sistema: 'zebra', linguagem: 'EPL', largura_mm: 100, tenant_id: 'outro', agent_id: 'outro' });
+  assert.strictEqual(r.ok, true);
+  const chamada = chamadasRpc.find((c) => c.nome === 'rpc_agente_cadastrar_impressora');
+  assert.deepStrictEqual(Object.keys(chamada.params.p_dados).sort(), ['largura_mm', 'linguagem', 'nome', 'nome_sistema']);
+  assert.ok(a.impressorasMap['imp-cad'], 'a lista deveria ser recarregada');
+  respostas.obter_config_impressao = antes;
+  await a.parar();
+});
+
+test('cadastro: recusa do WMS e WMS sem a função viram mensagens claras', async () => {
+  const a = new Agente();
+  await a.iniciar();
+  respostas.rpc_agente_cadastrar_impressora = { success: false, codigo: 'IMPRESSORA_JA_CADASTRADA', mensagem: 'Esta impressora já está cadastrada no WMS como zebra.' };
+  let r = await a.cadastrarImpressora({ nome: 'zebra', nome_sistema: 'zebra', linguagem: 'EPL' });
+  assert.deepStrictEqual([r.ok, r.status, r.codigo], [false, 409, 'IMPRESSORA_JA_CADASTRADA']);
+  falhasRpc.rpc_agente_cadastrar_impressora = 'Could not find the function public.rpc_agente_cadastrar_impressora(p_agent_id, p_dados) in the schema cache';
+  r = await a.cadastrarImpressora({ nome: 'zebra', nome_sistema: 'zebra', linguagem: 'EPL' });
+  assert.strictEqual(r.codigo, 'FUNCAO_INDISPONIVEL');
+  assert.match(r.mensagem, /Configurações de Impressão/);
+  delete falhasRpc.rpc_agente_cadastrar_impressora;
   await a.parar();
 });

@@ -28,6 +28,7 @@ pub fn run() {
             comandos::procurar_impressoras,
             comandos::impressoras_descobertas,
             comandos::imprimir_teste,
+            comandos::cadastrar_impressora,
             comandos::trocar_chave,
             comandos::iniciar_servico,
             comandos::abrir_pasta_logs,

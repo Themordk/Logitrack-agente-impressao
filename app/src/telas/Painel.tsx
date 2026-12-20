@@ -141,8 +141,8 @@ export function Painel({ status, aoProcurar, aoTrocarChave, avisar }: Props) {
             {a.impressoras.length === 0 ? (
               <EmptyState
                 title="Nenhuma impressora cadastrada para este agente"
-                description="Cadastre no WMS, em Configurações de Impressão › Impressoras, com o nome no Windows de uma impressora encontrada neste computador."
-                action={<Button size="sm" variant="outline" onClick={aoProcurar}>Ver impressoras encontradas</Button>}
+                description="Veja as impressoras deste computador e cadastre no WMS as de etiqueta."
+                action={<Button size="sm" variant="outline" onClick={aoProcurar}>Cadastrar impressoras</Button>}
               />
             ) : (
               <table className="w-full table-fixed text-body-sm">

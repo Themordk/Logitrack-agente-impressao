@@ -91,3 +91,17 @@ export interface RespostaAcao {
   mensagem?: string;
   [extra: string]: unknown;
 }
+
+/** Dados enviados para cadastrar uma impressora no WMS (rpc_agente_cadastrar_impressora). */
+export interface DadosCadastro {
+  nome: string;
+  tipo_conexao: 'USB' | 'REDE';
+  nome_sistema?: string;
+  endereco_ip?: string;
+  porta?: number;
+  linguagem: 'ZPL' | 'EPL' | 'TSPL';
+  largura_mm: number;
+  altura_mm: number;
+  dpi: number;
+  setor_uso: 'GERAL' | 'RECEBIMENTO' | 'EXPEDICAO' | 'INVENTARIO';
+}

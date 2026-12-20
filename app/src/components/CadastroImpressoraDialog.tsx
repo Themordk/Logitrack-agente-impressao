@@ -45,12 +45,22 @@ export function CadastroImpressoraDialog({ impressora: i, aoFechar, aoConcluir }
   const [erro, setErro] = useState<string | null>(null);
   const primeiro = useRef<HTMLInputElement>(null);
 
+  // Foco no nome só ao abrir. A tela de trás é redesenhada a cada leitura do
+  // estado (3 s) e passa um aoFechar novo: nada aqui pode depender dele, senão
+  // o cursor volta para o nome enquanto a pessoa preenche os outros campos.
+  const fechar = useRef(aoFechar);
+  fechar.current = aoFechar;
+  const ocupado = useRef(enviando);
+  ocupado.current = enviando;
+
   useEffect(() => {
     primeiro.current?.focus();
-    const esc = (e: KeyboardEvent) => e.key === 'Escape' && !enviando && aoFechar();
+    const esc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !ocupado.current) fechar.current();
+    };
     document.addEventListener('keydown', esc);
     return () => document.removeEventListener('keydown', esc);
-  }, [aoFechar, enviando]);
+  }, []);
 
   async function cadastrar(e: React.FormEvent) {
     e.preventDefault();

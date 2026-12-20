@@ -92,3 +92,59 @@ jobs:
             dist/LogiTrackPrintAgent.exe
             dist/LogiTrackPrintAgent.exe.sha256
           retention-days: 30
+
+  # O .exe também é compilado fora do Windows (no ambiente do Claude).
+  # Este par de jobs garante que um .exe compilado no Linux roda no Windows.
+  exe-compilado-no-linux:
+    name: Compilar o .exe no Linux
+    needs: testes-linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build:win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exe-compilado-no-linux
+          path: dist/LogiTrackPrintAgent.exe
+          retention-days: 3
+
+  exe-do-linux-no-windows:
+    name: Rodar no Windows o .exe compilado no Linux
+    needs: exe-compilado-no-linux
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: exe-compilado-no-linux
+          path: dist
+      - name: Comandos básicos
+        shell: pwsh
+        run: |
+          $env:LT_DATA_DIR = Join-Path $env:RUNNER_TEMP 'lt-cruzado'
+          .\dist\LogiTrackPrintAgent.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "--help falhou ($LASTEXITCODE)" }
+          .\dist\LogiTrackPrintAgent.exe --status --json
+          if ($LASTEXITCODE -ne 0) { throw "--status falhou ($LASTEXITCODE)" }
+          .\dist\LogiTrackPrintAgent.exe --descobrir --json
+          if ($LASTEXITCODE -ne 0) { throw "--descobrir falhou ($LASTEXITCODE)" }
+      - name: Modo serviço
+        shell: pwsh
+        run: |
+          $env:LT_DATA_DIR = Join-Path $env:RUNNER_TEMP 'lt-cruzado-servico'
+          $env:LT_API_PORTA = '17891'
+          $saida = Join-Path $env:RUNNER_TEMP 'cruzado.out'
+          $p = Start-Process -FilePath .\dist\LogiTrackPrintAgent.exe -PassThru -NoNewWindow -RedirectStandardOutput $saida -RedirectStandardError "$saida.err"
+          Start-Sleep -Seconds 8
+          try {
+            $token = Get-Content (Join-Path $env:LT_DATA_DIR 'api-token')
+            $status = Invoke-RestMethod -Uri http://127.0.0.1:17891/v1/status -Headers @{ 'X-LT-Token' = $token }
+          } finally {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            Get-Content $saida, "$saida.err" -ErrorAction SilentlyContinue
+          }
+          if ($status.fase -ne 'aguardando_ativacao') { throw "fase inesperada: $($status.fase)" }

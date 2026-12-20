@@ -58,6 +58,26 @@ jobs:
           .\dist\LogiTrackPrintAgent.exe --descobrir --json
           if ($LASTEXITCODE -ne 0) { throw "busca de impressoras falhou no executável" }
 
+      - name: Conferir o modo serviço (sobe sem chave e responde)
+        shell: pwsh
+        run: |
+          $env:LT_DATA_DIR = Join-Path $env:RUNNER_TEMP 'lt-servico'
+          $env:LT_API_PORTA = '17890'
+          $saida = Join-Path $env:RUNNER_TEMP 'servico.out'
+          $p = Start-Process -FilePath .\dist\LogiTrackPrintAgent.exe -PassThru -NoNewWindow -RedirectStandardOutput $saida -RedirectStandardError "$saida.err"
+          Start-Sleep -Seconds 8
+          try {
+            $token = Get-Content (Join-Path $env:LT_DATA_DIR 'api-token')
+            $status = Invoke-RestMethod -Uri http://127.0.0.1:17890/v1/status -Headers @{ 'X-LT-Token' = $token }
+          } finally {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            Get-Content $saida, "$saida.err" -ErrorAction SilentlyContinue
+          }
+          if ($status.fase -ne 'aguardando_ativacao') { throw "fase inesperada: $($status.fase)" }
+          $logs = Get-ChildItem (Join-Path $env:LT_DATA_DIR 'logs') -Filter 'agent-*.log'
+          if (-not $logs) { throw 'nenhum arquivo de log foi criado' }
+          icacls $env:LT_DATA_DIR
+
       - name: Registrar o sha256
         shell: pwsh
         run: |

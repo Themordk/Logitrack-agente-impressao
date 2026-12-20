@@ -480,7 +480,23 @@ function executarReset() {
 // 7. ENCERRAMENTO
 // ============================================================
 
+// Aberto com duplo clique: terminal e nenhum argumento
+const DUPLO_CLIQUE = TERMINAL && args.length === 0;
+let saindo = false;
+
 function sair(codigo) {
+  if (saindo) return;
+  saindo = true;
+
+  // Com duplo clique, a janela do Windows fecharia antes de a pessoa ler o
+  // erro. Mantém aberta até apertar Enter.
+  if (DUPLO_CLIQUE && codigo !== 0) {
+    console.error('\n  Pressione Enter para fechar esta janela.');
+    process.stdin.resume();
+    process.stdin.once('data', () => process.exit(codigo));
+    return;
+  }
+
   // Dá tempo para o logger gravar em disco
   setTimeout(() => process.exit(codigo), 300);
 }
@@ -498,8 +514,11 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 process.on('uncaughtException', (err) => {
   // Estado desconhecido: encerra e deixa o serviço (NSSM) reiniciar em 10 s.
-  logger.error(`Erro não capturado: ${err.message}`);
-  logger.error(err.stack);
+  if (TERMINAL) console.error(`\n  Erro inesperado: ${err.message}`);
+  try {
+    logger.error(`Erro não capturado: ${err.message}`);
+    logger.error(err.stack);
+  } catch (_) { /* logger indisponível */ }
   sair(1);
 });
 

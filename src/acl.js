@@ -27,8 +27,29 @@ function icacls(args) {
   execFileSync('icacls', args, { windowsHide: true, timeout: 15000, stdio: 'ignore' });
 }
 
+/**
+ * true se o processo roda como Sistema ou como administrador elevado
+ * (nível de integridade Alto ou Sistema).
+ *
+ * Importante: sem esta conferência, um usuário comum que é dono da pasta
+ * consegue trocar as permissões dela e acaba se trancando para fora
+ * (o que derrubava o agente aberto com duplo clique na 1.2.0).
+ */
+function ehElevado() {
+  if (os.platform() !== 'win32') return typeof process.getuid === 'function' && process.getuid() === 0;
+  try {
+    const grupos = execFileSync('whoami', ['/groups'], { windowsHide: true, timeout: 10000, encoding: 'utf8' });
+    return /S-1-16-12288|S-1-16-16384/.test(grupos);
+  } catch (_) {
+    return false;
+  }
+}
+
 function protegerPastaDados() {
   if (os.platform() !== 'win32') return { ok: true, ignorado: true };
+  if (!ehElevado()) {
+    return { ok: false, ignorado: true, erro: 'sem permissão de administrador; permissões mantidas como estão' };
+  }
 
   try {
     garantirPastas();
@@ -57,7 +78,7 @@ function protegerPastaDados() {
  * que podem ser criados depois da pasta).
  */
 function liberarLeitura(arquivo) {
-  if (os.platform() !== 'win32') return;
+  if (os.platform() !== 'win32' || !ehElevado()) return;
   try {
     icacls([arquivo, '/grant:r', `${USUARIOS}:R`]);
   } catch (_) {
@@ -65,4 +86,4 @@ function liberarLeitura(arquivo) {
   }
 }
 
-module.exports = { protegerPastaDados, liberarLeitura };
+module.exports = { protegerPastaDados, liberarLeitura, ehElevado };

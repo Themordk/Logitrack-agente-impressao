@@ -17,6 +17,7 @@
  *   Comandos (executam e saem):
  *     --status [--json]                 situação da configuração
  *     --descobrir [--rede] [--json]     lista as impressoras deste computador
+ *     --imprimir-teste --impressora=NOME [--linguagem=EPL] [--json]
  *     --migrar [--de=PASTA] [--json]    importa a configuração antiga
  *     --trocar-chave --key=UUID [--json]  ativa com outra chave (administrador)
  *     --reset                           remove a configuração
@@ -38,6 +39,9 @@ const FLAG_UNINSTALL_SERVICE = tem('--uninstall-service');
 const FLAG_ACTIVATE = tem('--activate', '-a');
 const FLAG_TROCAR_CHAVE = tem('--trocar-chave', '--somente-ativar');
 const FLAG_DESCOBRIR = tem('--descobrir');
+const FLAG_IMPRIMIR_TESTE = tem('--imprimir-teste');
+const NOME_IMPRESSORA = valor('--impressora=');
+const LINGUAGEM = valor('--linguagem=');
 const FLAG_REDE = tem('--rede');
 const FLAG_MIGRAR = tem('--migrar');
 const FLAG_JSON = tem('--json');
@@ -119,6 +123,7 @@ async function main() {
   if (FLAG_INSTALL_SERVICE) { await require('./service-install').instalarServico(); return sair(0); }
   if (FLAG_UNINSTALL_SERVICE) { await require('./service-install').desinstalarServico(); return sair(0); }
   if (FLAG_DESCOBRIR) { return sair(await executarDescoberta()); }
+  if (FLAG_IMPRIMIR_TESTE) { return sair(await executarImpressaoTeste()); }
   if (FLAG_TROCAR_CHAVE) { return sair(await executarTrocaDeChave()); }
 
   await iniciarModoAgente();
@@ -490,6 +495,29 @@ async function executarDescoberta() {
   }
 }
 
+/**
+ * Imprime a etiqueta de teste numa impressora do Windows, sem passar pelo
+ * WMS. Serve para diagnóstico no cliente e para o teste do executável.
+ */
+async function executarImpressaoTeste() {
+  const responder = (ok, mensagem) => {
+    FLAG_JSON ? imprimirJson({ ok, mensagem }) : (ok ? console.log(`\n  ${mensagem}\n`) : console.error(`\n  ${mensagem}\n`));
+    return ok ? 0 : 1;
+  };
+  if (!NOME_IMPRESSORA) return responder(false, 'Informe a impressora: --impressora="nome no Windows".');
+  const linguagem = (LINGUAGEM || 'ZPL').toUpperCase();
+  if (!['ZPL', 'EPL', 'TSPL'].includes(linguagem)) return responder(false, 'Linguagem deve ser ZPL, EPL ou TSPL.');
+
+  const { enviarParaImpressora } = require('./printer');
+  const { gerarEtiquetaTeste } = require('./etiqueta-teste');
+  const comando = gerarEtiquetaTeste(linguagem, { impressora: NOME_IMPRESSORA, agente: require('os').hostname() });
+  const r = await enviarParaImpressora(
+    { nome: NOME_IMPRESSORA, nome_sistema: NOME_IMPRESSORA, tipo_conexao: 'USB', linguagem },
+    comando
+  );
+  return responder(r.success, r.success ? `Etiqueta de teste (${linguagem}) enviada para "${NOME_IMPRESSORA}".` : r.message);
+}
+
 function executarReset() {
   if (existeConfig()) {
     removerConfig();
@@ -646,12 +674,14 @@ function exibirAjuda() {
     --activate, -a            Força nova ativação no terminal
     --trocar-chave --key=UUID Troca a chave e avisa o serviço (administrador)
     --descobrir [--rede]      Lista as impressoras deste computador
+    --imprimir-teste --impressora=NOME [--linguagem=ZPL|EPL|TSPL]
+                              Imprime a etiqueta de teste sem passar pelo WMS
     --migrar [--de=PASTA]     Importa a configuração da versão 1.0.0/1.1.0
     --status, -s              Mostra a situação da configuração
     --reset                   Remove a configuração
     --install-service         Instala o serviço do Windows (administrador)
     --uninstall-service       Remove o serviço do Windows (administrador)
-    --json                    Saída em JSON (status, descobrir, migrar, trocar-chave)
+    --json                    Saída em JSON (status, descobrir, imprimir-teste, migrar, trocar-chave)
     --help, -h                Mostra esta ajuda
 `);
 }

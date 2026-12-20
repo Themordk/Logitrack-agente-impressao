@@ -78,6 +78,10 @@ jobs:
           if (-not $logs) { throw 'nenhum arquivo de log foi criado' }
           icacls $env:LT_DATA_DIR
 
+      - name: Imprimir de verdade com o executável (porta em arquivo)
+        shell: pwsh
+        run: ./.github/scripts/teste-impressao.ps1 -Exe ./dist/LogiTrackPrintAgent.exe
+
       - name: Registrar o sha256
         shell: pwsh
         run: |
@@ -118,6 +122,7 @@ jobs:
     needs: exe-compilado-no-linux
     runs-on: windows-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: exe-compilado-no-linux
@@ -148,3 +153,6 @@ jobs:
             Get-Content $saida, "$saida.err" -ErrorAction SilentlyContinue
           }
           if ($status.fase -ne 'aguardando_ativacao') { throw "fase inesperada: $($status.fase)" }
+      - name: Imprimir de verdade com o executável (porta em arquivo)
+        shell: pwsh
+        run: ./.github/scripts/teste-impressao.ps1 -Exe ./dist/LogiTrackPrintAgent.exe

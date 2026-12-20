@@ -17,6 +17,8 @@ const path = require('path');
 const os = require('os');
 const logger = require('./logger');
 const POWERSHELL_EXE = require('./powershell-path');
+const powershell = require('./powershell');
+const { SCRIPT_RAW } = require('./raw-print-script');
 
 const TCP_CONNECT_TIMEOUT = 5000;
 const TCP_WRITE_TIMEOUT = 10000;
@@ -202,7 +204,7 @@ function enviarViaTcp(ip, porta, comando) {
 /**
  * Envia comando para impressora compartilhada via Windows.
  * Usa a API nativa do Windows Spooler (winspool.drv) com tipo RAW
- * via script PowerShell raw-print.ps1
+ * via API do spooler (script em src/raw-print-script.js)
  */
 function enviarViaCompartilhamento(uncPath, comando) {
   return enviarViaRawPrint(uncPath, comando);
@@ -284,86 +286,26 @@ function enviarViaRawPrint(printerName, comando) {
     }
 
     // ────────────────────────────────────────────────────────
-    // MÉTODO 1+2: RAW print via PowerShell (winspool.drv API)
+    // RAW print pela API do spooler (winspool.drv).
     // Usado para impressoras locais (USB/nome amigável) e como
     // fallback para UNC quando a gravação direta falha.
+    // O script vai em memória (-EncodedCommand): dentro do .exe um
+    // arquivo .ps1 fica num disco virtual que o PowerShell não abre.
     // ────────────────────────────────────────────────────────
+    const r = await powershell.executar(SCRIPT_RAW, {
+      env: { LT_IMPRESSORA: printerName, LT_ARQUIVO: tmpFile, LT_DOCUMENTO: 'LogiTrack_Label' },
+      timeout: CMD_TIMEOUT,
+    });
+    limparTmp(tmpFile);
 
-    // Localizar o script raw-print.ps1
-    // Pode estar em: mesmo diretório do exe (pkg) ou em src/ (dev)
-    const scriptLocations = [
-      path.join(path.dirname(process.execPath || ''), 'raw-print.ps1'),
-      path.join(__dirname, 'raw-print.ps1'),
-      path.join(process.cwd(), 'src', 'raw-print.ps1'),
-      path.join(process.cwd(), 'raw-print.ps1'),
-    ];
-
-    let scriptPath = null;
-    for (const loc of scriptLocations) {
-      if (fs.existsSync(loc)) {
-        scriptPath = loc;
-        break;
-      }
-    }
-
-    if (scriptPath) {
-      // MÉTODO 1: Usar script raw-print.ps1 (preferido)
-      logger.debug(`Usando raw-print.ps1: ${scriptPath}`);
-      logger.debug(`PowerShell exe: ${POWERSHELL_EXE}`);
-      // Argumentos em lista: o PowerShell recebe o nome como valor literal do parâmetro
-      const result = await execFilePromise(POWERSHELL_EXE, [
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath,
-        '-PrinterName', printerName, '-FilePath', tmpFile, '-DocName', 'LogiTrack_Label',
-      ], CMD_TIMEOUT);
-      limparTmp(tmpFile);
-
-      if (result.success && result.stdout.startsWith('OK:')) {
-        logger.info(`✅ ${result.stdout} → "${printerName}" (via raw-print.ps1)`);
-        resolve({ success: true, message: `Impresso RAW em "${printerName}": ${result.stdout}` });
-      } else {
-        const errMsg = result.stdout || result.stderr || result.error || 'Erro desconhecido';
-        logger.error(`❌ raw-print.ps1 falhou: ${errMsg}`);
-        resolve({ success: false, message: `Erro RAW print "${printerName}": ${errMsg}` });
-      }
+    const linha = (r.stdout.split(/\r?\n/).filter(Boolean).pop() || '').trim();
+    if (linha.startsWith('OK:')) {
+      logger.info(`✅ ${linha.slice(3)} bytes enviados → "${printerName}"`);
+      resolve({ success: true, message: `Impresso RAW em "${printerName}": ${linha.slice(3)} bytes` });
     } else {
-      // MÉTODO 2: Fallback — inline PowerShell com Add-Type (sem arquivo .ps1)
-      logger.debug('raw-print.ps1 não encontrado, usando inline PowerShell');
-      logger.debug(`PowerShell exe: ${POWERSHELL_EXE}`);
-      // Nome e arquivo chegam por variável de ambiente, nunca dentro do script
-      const psInline =
-        "Add-Type -TypeDefinition @'\n" +
-        'using System;using System.IO;using System.Runtime.InteropServices;' +
-        'public class RP{' +
-        '[StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]public struct DI{[MarshalAs(UnmanagedType.LPWStr)]public string n;[MarshalAs(UnmanagedType.LPWStr)]public string o;[MarshalAs(UnmanagedType.LPWStr)]public string d;}' +
-        '[DllImport("winspool.drv",CharSet=CharSet.Unicode,SetLastError=true)]public static extern bool OpenPrinter(string p,out IntPtr h,IntPtr d);' +
-        '[DllImport("winspool.drv",CharSet=CharSet.Unicode,SetLastError=true)]public static extern bool StartDocPrinter(IntPtr h,int l,ref DI i);' +
-        '[DllImport("winspool.drv",SetLastError=true)]public static extern bool StartPagePrinter(IntPtr h);' +
-        '[DllImport("winspool.drv",SetLastError=true)]public static extern bool WritePrinter(IntPtr h,IntPtr b,int c,out int w);' +
-        '[DllImport("winspool.drv",SetLastError=true)]public static extern bool EndPagePrinter(IntPtr h);' +
-        '[DllImport("winspool.drv",SetLastError=true)]public static extern bool EndDocPrinter(IntPtr h);' +
-        '[DllImport("winspool.drv",SetLastError=true)]public static extern bool ClosePrinter(IntPtr h);' +
-        'public static string Send(string pn,byte[] data){IntPtr h;if(!OpenPrinter(pn,out h,IntPtr.Zero))return "ERRO:OpenPrinter "+Marshal.GetLastWin32Error();' +
-        'var di=new DI{n="LogiTrack",o=null,d="RAW"};StartDocPrinter(h,1,ref di);StartPagePrinter(h);' +
-        'IntPtr pb=Marshal.AllocCoTaskMem(data.Length);Marshal.Copy(data,0,pb,data.Length);int w;WritePrinter(h,pb,data.Length,out w);Marshal.FreeCoTaskMem(pb);' +
-        'EndPagePrinter(h);EndDocPrinter(h);ClosePrinter(h);return "OK:"+w;}' +
-        '}' +
-        "\n'@;" +
-        '$b=[IO.File]::ReadAllBytes($env:LT_FILE);' +
-        'Write-Output([RP]::Send($env:LT_PRINTER,$b))';
-
-      const result = await execFilePromise(POWERSHELL_EXE,
-        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psInline],
-        CMD_TIMEOUT, { LT_PRINTER: printerName, LT_FILE: tmpFile });
-      limparTmp(tmpFile);
-
-      if (result.success && result.stdout.startsWith('OK:')) {
-        logger.info(`✅ ${result.stdout} → "${printerName}" (inline PS)`);
-        resolve({ success: true, message: `Impresso RAW em "${printerName}": ${result.stdout}` });
-      } else {
-        const errMsg = result.stdout || result.stderr || result.error || 'Erro desconhecido';
-        logger.error(`❌ Inline PS falhou: ${errMsg}`);
-        resolve({ success: false, message: `Erro RAW print "${printerName}": ${errMsg}` });
-      }
+      const motivo = linha.startsWith('ERRO:') ? linha.slice(5) : (r.erro || r.stderr || linha || 'erro desconhecido');
+      logger.error(`❌ Impressão RAW falhou em "${printerName}": ${motivo}`);
+      resolve({ success: false, message: `Erro RAW print "${printerName}": ${motivo}` });
     }
   });
 }

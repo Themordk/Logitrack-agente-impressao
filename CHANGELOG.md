@@ -19,6 +19,17 @@
   mostra a fase `desativado` e confere de novo a cada 5 minutos.
 - **Troca de chave** com `--trocar-chave --key=UUID` (administrador), que avisa o
   serviço em execução.
+- **Impressora nova sem reiniciar:** pedido para uma impressora que o agente ainda
+  não conhece faz ele recarregar a lista do WMS; a recarga de 5 minutos também traz
+  as impressoras.
+- **`--imprimir-teste --impressora=NOME [--linguagem=EPL]`** imprime a etiqueta de
+  teste direto no Windows, sem o WMS.
+
+### Correções
+- **Impressão USB/spooler no executável:** o `raw-print.ps1` ficava no disco virtual
+  do `.exe`, que o PowerShell não abre; a impressão falhava mostrando só o cabeçalho
+  do PowerShell. O script agora vai em memória (`-EncodedCommand`). O GitHub testa a
+  impressão de verdade com o `.exe` compilado.
 
 ### Mudanças
 - **Node 22** com `@yao-pkg/pkg` (o `pkg` original e o Node 18 foram descontinuados).

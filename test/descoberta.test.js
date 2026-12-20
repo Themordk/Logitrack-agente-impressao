@@ -63,3 +63,12 @@ test('decodifica a saída base64 do PowerShell, com acentos', () => {
   assert.deepStrictEqual(um, [{ nome: 'X' }]);
   assert.deepStrictEqual(_decodificarSaida(''), []);
 });
+
+test('impressoras comuns e de cupom são marcadas como não sendo de etiqueta', () => {
+  const epson = classificar({ nome: 'EPSON L3250 Series', driver: 'EPSON L3250 Series', porta: 'USB005' });
+  assert.strictEqual(epson.etiqueta, false);
+  assert.match(epson.observacao, /Não parece impressora de etiquetas/);
+  assert.strictEqual(classificar({ nome: 'POS-58', driver: 'POS-58', porta: 'USB001' }).etiqueta, false);
+  assert.strictEqual(classificar({ nome: 'zebra', driver: 'ZDesigner TLP 2844', porta: 'USB006' }).etiqueta, true);
+  assert.strictEqual(classificar({ nome: 'Brother QL-800', driver: 'Brother QL-800', porta: 'USB003' }).etiqueta, true);
+});

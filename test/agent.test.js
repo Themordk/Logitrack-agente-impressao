@@ -97,3 +97,17 @@ test('etiqueta de teste usa a linguagem da impressora e entra no histórico', as
   assert.strictEqual(inexistente.codigo, 'IMPRESSORA_NAO_ENCONTRADA');
   await a.parar();
 });
+
+test('impressora cadastrada depois do início: recarrega e imprime', async () => {
+  const a = new Agente();
+  await a.iniciar();
+  respostas.obter_config_impressao = {
+    ...respostas.obter_config_impressao,
+    impressoras: [...respostas.obter_config_impressao.impressoras, { id: 'imp-nova', nome: 'ilha-rec', tipo_conexao: 'USB', nome_sistema: 'ilha-rec', linguagem: 'ZPL' }],
+  };
+  respostas.obter_template_renderizado = { success: true, comando: '^XA^XZ', linguagem: 'ZPL' };
+  const r = await a.processarJob({ id: 'job-1', impressora_id: 'imp-nova', template_id: 'tpl', dados: {}, tentativa: 1 });
+  assert.notStrictEqual(r.erro_mensagem, 'Impressora não encontrada na configuração do agent');
+  assert.ok(a.impressorasMap['imp-nova'], 'a impressora nova deveria estar no mapa');
+  await a.parar();
+});

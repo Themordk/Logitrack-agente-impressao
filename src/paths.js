@@ -47,6 +47,15 @@ function resolverPastaDados() {
 const PASTA_DADOS = resolverPastaDados();
 const PASTA_LOGS = path.join(PASTA_DADOS, 'logs');
 
+// Usada só quando a pasta de logs principal não aceita gravação (ex.: o
+// agente aberto sem permissão de administrador). Fica no perfil do usuário,
+// para sempre haver um registro do que aconteceu.
+const PASTA_LOGS_RESERVA = process.env.LT_DATA_DIR
+  ? path.join(PASTA_DADOS, 'logs-reserva')
+  : os.platform() === 'win32'
+    ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'CORE LogiTrack', 'Agente de impressao', 'logs')
+    : path.join(os.tmpdir(), 'core-logitrack-agente-logs');
+
 const ARQUIVO_CONFIG = path.join(PASTA_DADOS, 'config.encrypted');
 const ARQUIVO_TOKEN_API = path.join(PASTA_DADOS, 'api-token');
 const ARQUIVO_DESCOBERTA = path.join(PASTA_DADOS, 'impressoras-descobertas.json');
@@ -63,6 +72,7 @@ module.exports = {
   PASTA_PROGRAMA,
   PASTA_DADOS,
   PASTA_LOGS,
+  PASTA_LOGS_RESERVA,
   ARQUIVO_CONFIG,
   ARQUIVO_TOKEN_API,
   ARQUIVO_DESCOBERTA,

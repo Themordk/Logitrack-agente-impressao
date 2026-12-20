@@ -13,7 +13,12 @@
 const { execFile, execFileSync } = require('child_process');
 const POWERSHELL_EXE = require('./powershell-path');
 
+// Sem isto o PowerShell escreve a barra de progresso ("Preparando módulos
+// para primeiro uso") em CLIXML na tela de quem chamou.
+const PREFIXO = "$ProgressPreference = 'SilentlyContinue'\n";
+
 function argumentos(script) {
+  script = PREFIXO + script;
   return [
     '-NoProfile',
     '-NonInteractive',
@@ -36,6 +41,7 @@ function executarSync(script, { env, timeout = 15000 } = {}) {
     windowsHide: true,
     encoding: 'utf8',
     maxBuffer: 10 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
 }
 

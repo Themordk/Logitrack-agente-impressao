@@ -10,8 +10,8 @@
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
     "test": "node --test \"test/**/*.test.js\"",
-    "build:win": "pkg . --targets node22-win-x64 --output dist/LogiTrackPrintAgent.exe --compress GZip",
-    "build:linux": "pkg . --targets node22-linux-x64 --output dist/logitrack-print-agent --compress GZip",
+    "build:win": "pkg . --targets node22-win-x64 --output dist/LogiTrackPrintAgent.exe --compress GZip --no-bytecode --public-packages \"*\" --public",
+    "build:linux": "pkg . --targets node22-linux-x64 --output dist/logitrack-print-agent --compress GZip --no-bytecode --public-packages \"*\" --public",
     "activate": "node src/index.js --activate",
     "status": "node src/index.js --status",
     "reset": "node src/index.js --reset"
@@ -35,7 +35,14 @@
     ],
     "outputPath": "dist"
   },
-  "keywords": ["logitrack", "wms", "print", "thermal", "zpl", "agent"],
+  "keywords": [
+    "logitrack",
+    "wms",
+    "print",
+    "thermal",
+    "zpl",
+    "agent"
+  ],
   "author": "CORE LogiTrack",
   "license": "PROPRIETARY",
   "dependencies": {

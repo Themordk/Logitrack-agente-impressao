@@ -49,6 +49,10 @@ $json = ConvertTo-Json -InputObject $lista -Compress -Depth 3
 
 const VIRTUAIS = /microsoft print to pdf|microsoft xps|onenote|\bfax\b|pdf ?creator|cutepdf|adobe pdf|foxit|nitro|snagit|anydesk|teamviewer/i;
 const PORTAS_VIRTUAIS = /^(portprompt:|file:|nul:?|xps|shrfax:|onenote|ts\d+|ne\d+:?)$/i;
+// Impressoras comuns (jato de tinta, laser) e de cupom: o agente não imprime
+// etiquetas nelas. Aparecem na busca, marcadas, para não serem cadastradas.
+const NAO_ETIQUETA = /\bEPSON (L|WF|XP|ET|M)\d|\bEPSON TM-|\bHP (LaserJet|DeskJet|OfficeJet|Smart Tank|Ink Tank|ENVY|Neverstop)|\bCanon\b|\bBrother (?!QL|TD)|\bRicoh\b|\bXerox\b|\bLexmark\b|\bKyocera\b|\bSamsung\b|\bPOS-?(58|80)\b|\bBematech\b|\bDaruma\b|\bElgin (i9|i7|VOX)\b/i;
+
 const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 const HOST = /^[A-Za-z0-9.-]{1,253}$/;
 
@@ -86,12 +90,15 @@ function classificar(item) {
     compartilhada: Boolean(item.compartilhada) || conexaoUsuario,
     virtual,
     nome_permitido: nomeSeguro(nome),
+    etiqueta: !NAO_ETIQUETA.test(`${nome} ${item.driver || ''}`),
     status_windows: item.status || null,
     observacao: null,
   };
 
   if (virtual) {
     sugestao.observacao = 'Impressora virtual: ignorada.';
+  } else if (!sugestao.etiqueta) {
+    sugestao.observacao = 'Não parece impressora de etiquetas (jato de tinta, laser ou cupom).';
   } else if (!sugestao.nome_permitido) {
     sugestao.observacao = 'O nome tem caracteres não permitidos. Renomeie a impressora no Windows.';
   } else if (conexaoUsuario) {
@@ -218,6 +225,7 @@ async function procurarImpressoras({ rede = false } = {}) {
         compartilhada: false,
         virtual: false,
         nome_permitido: true,
+        etiqueta: true,
         status_windows: null,
         observacao: 'Encontrada na rede (porta 9100). Confirme a linguagem no cadastro.',
       });

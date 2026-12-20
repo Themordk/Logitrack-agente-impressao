@@ -17,6 +17,7 @@
  *   Comandos (executam e saem):
  *     --status [--json]                 situação da configuração
  *     --descobrir [--rede] [--json]     lista as impressoras deste computador
+ *     --imprimir-teste --impressora=NOME [--linguagem=EPL] [--json]
  *     --migrar [--de=PASTA] [--json]    importa a configuração antiga
  *     --trocar-chave --key=UUID [--json]  ativa com outra chave (administrador)
  *     --reset                           remove a configuração
@@ -38,6 +39,9 @@ const FLAG_UNINSTALL_SERVICE = tem('--uninstall-service');
 const FLAG_ACTIVATE = tem('--activate', '-a');
 const FLAG_TROCAR_CHAVE = tem('--trocar-chave', '--somente-ativar');
 const FLAG_DESCOBRIR = tem('--descobrir');
+const FLAG_IMPRIMIR_TESTE = tem('--imprimir-teste');
+const NOME_IMPRESSORA = valor('--impressora=');
+const LINGUAGEM = valor('--linguagem=');
 const FLAG_REDE = tem('--rede');
 const FLAG_MIGRAR = tem('--migrar');
 const FLAG_JSON = tem('--json');
@@ -45,6 +49,10 @@ const FLAG_KEY = valor('--key=');
 const PASTA_MIGRACAO = valor('--de=');
 
 const TERMINAL = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+// Há uma janela de console (mesmo que a entrada não seja interativa)
+const CONSOLE = Boolean(process.stdout.isTTY || process.stderr.isTTY || process.stdin.isTTY);
+// Aberto com duplo clique: janela de console e nenhum argumento
+const DUPLO_CLIQUE = CONSOLE && args.length === 0;
 
 function imprimirJson(objeto) {
   process.stdout.write(`${JSON.stringify(objeto, null, 2)}\n`);
@@ -91,7 +99,8 @@ const { ativarAgent, solicitarChaveApi, mensagemAtivacao } = require('./activati
 const { existeConfig, removerConfig, getConfigPath, carregarConfig } = require('./config-store');
 const { iniciarApiLocal, obterToken } = require('./api-local');
 const { procurarImpressoras, ultimaBusca } = require('./descoberta');
-const { protegerPastaDados, liberarLeitura } = require('./acl');
+const { protegerPastaDados, liberarLeitura, ehElevado } = require('./acl');
+const path = require('path');
 const { PASTA_DADOS, ARQUIVO_TOKEN_API, ARQUIVO_DESCOBERTA } = require('./paths');
 
 const ESPERA_DESATIVADO_MS = 5 * 60 * 1000;
@@ -114,13 +123,32 @@ async function main() {
   if (FLAG_INSTALL_SERVICE) { await require('./service-install').instalarServico(); return sair(0); }
   if (FLAG_UNINSTALL_SERVICE) { await require('./service-install').desinstalarServico(); return sair(0); }
   if (FLAG_DESCOBRIR) { return sair(await executarDescoberta()); }
+  if (FLAG_IMPRIMIR_TESTE) { return sair(await executarImpressaoTeste()); }
   if (FLAG_TROCAR_CHAVE) { return sair(await executarTrocaDeChave()); }
 
   await iniciarModoAgente();
 }
 
 async function iniciarModoAgente() {
-  if (TERMINAL) exibirBanner();
+  if (CONSOLE) exibirBanner();
+
+  const elevado = ehElevado();
+  logger.info(`Execução: console=${CONSOLE} entrada interativa=${TERMINAL} administrador=${elevado} logs=${logger.pastaLogs || 'só no console'}`);
+
+  // Duplo clique sem permissão de administrador: pede a permissão ao
+  // Windows (UAC) e abre de novo, já elevado. A pasta do ProgramData e o
+  // serviço exigem administrador.
+  if (DUPLO_CLIQUE && process.pkg && os.platform() === 'win32' && !elevado) {
+    console.log('  Este programa precisa de permissão de administrador.');
+    console.log('  Confirme na janela do Windows que vai aparecer.\n');
+    if (await relancarComoAdministrador()) {
+      saindo = true;
+      return setTimeout(() => process.exit(0), 300);
+    }
+    console.error('  A permissão de administrador não foi concedida.');
+    console.error('  Clique com o botão direito no programa e escolha "Executar como administrador".');
+    return sair(1);
+  }
 
   logger.info(`CORE LogiTrack - Agente de impressão ${config.version} · pasta de dados: ${PASTA_DADOS}`);
   if (relatorioMigracao && relatorioMigracao.migrado) {
@@ -467,6 +495,29 @@ async function executarDescoberta() {
   }
 }
 
+/**
+ * Imprime a etiqueta de teste numa impressora do Windows, sem passar pelo
+ * WMS. Serve para diagnóstico no cliente e para o teste do executável.
+ */
+async function executarImpressaoTeste() {
+  const responder = (ok, mensagem) => {
+    FLAG_JSON ? imprimirJson({ ok, mensagem }) : (ok ? console.log(`\n  ${mensagem}\n`) : console.error(`\n  ${mensagem}\n`));
+    return ok ? 0 : 1;
+  };
+  if (!NOME_IMPRESSORA) return responder(false, 'Informe a impressora: --impressora="nome no Windows".');
+  const linguagem = (LINGUAGEM || 'ZPL').toUpperCase();
+  if (!['ZPL', 'EPL', 'TSPL'].includes(linguagem)) return responder(false, 'Linguagem deve ser ZPL, EPL ou TSPL.');
+
+  const { enviarParaImpressora } = require('./printer');
+  const { gerarEtiquetaTeste } = require('./etiqueta-teste');
+  const comando = gerarEtiquetaTeste(linguagem, { impressora: NOME_IMPRESSORA, agente: require('os').hostname() });
+  const r = await enviarParaImpressora(
+    { nome: NOME_IMPRESSORA, nome_sistema: NOME_IMPRESSORA, tipo_conexao: 'USB', linguagem },
+    comando
+  );
+  return responder(r.success, r.success ? `Etiqueta de teste (${linguagem}) enviada para "${NOME_IMPRESSORA}".` : r.message);
+}
+
 function executarReset() {
   if (existeConfig()) {
     removerConfig();
@@ -480,7 +531,26 @@ function executarReset() {
 // 7. ENCERRAMENTO
 // ============================================================
 
+let saindo = false;
+
 function sair(codigo) {
+  if (saindo) return;
+  saindo = true;
+
+  // Com duplo clique, a janela do Windows fecharia antes de a pessoa ler o
+  // erro. Mantém aberta até apertar Enter.
+  if (DUPLO_CLIQUE && codigo !== 0) {
+    if (logger.pastaLogs) console.error(`\n  Log desta execução: ${logger.pastaLogs}`);
+    console.error('\n  Pressione Enter para fechar esta janela.');
+    // Se a entrada não for interativa, fecha sozinha depois de 2 minutos
+    setTimeout(() => process.exit(codigo), 120000);
+    try {
+      process.stdin.resume();
+      process.stdin.once('data', () => process.exit(codigo));
+    } catch (_) { /* sem entrada: espera o tempo acima */ }
+    return;
+  }
+
   // Dá tempo para o logger gravar em disco
   setTimeout(() => process.exit(codigo), 300);
 }
@@ -493,13 +563,41 @@ async function shutdown(sinal) {
   sair(0);
 }
 
+/**
+ * Abre este mesmo executável de novo, com permissão de administrador (UAC).
+ * Devolve false se a pessoa recusar ou o Windows não permitir.
+ */
+async function relancarComoAdministrador() {
+  const { executar } = require('./powershell');
+  const r = await executar(
+    "$ErrorActionPreference = 'Stop'\nStart-Process -FilePath $env:LT_EXE -WorkingDirectory $env:LT_DIR -Verb RunAs",
+    { env: { LT_EXE: process.execPath, LT_DIR: path.dirname(process.execPath) }, timeout: 120000 }
+  );
+  if (!r.ok) logger.warn(`Elevação recusada ou falhou: ${r.stderr || r.erro}`);
+  return r.ok;
+}
+
+// Se nada mais mantiver o processo vivo, a janela fecharia calada. Com
+// duplo clique, explica o motivo e espera.
+process.on('beforeExit', () => {
+  if (DUPLO_CLIQUE && !saindo) {
+    const e = estado.obter();
+    console.error(`\n  O agente parou${e.mensagem ? `: ${e.mensagem}` : '.'}`);
+    logger.warn(`Processo sem tarefas ativas (fase: ${e.fase}).`);
+    sair(1);
+  }
+});
+
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 process.on('uncaughtException', (err) => {
   // Estado desconhecido: encerra e deixa o serviço (NSSM) reiniciar em 10 s.
-  logger.error(`Erro não capturado: ${err.message}`);
-  logger.error(err.stack);
+  if (CONSOLE) console.error(`\n  Erro inesperado: ${err.message}`);
+  try {
+    logger.error(`Erro não capturado: ${err.message}`);
+    logger.error(err.stack);
+  } catch (_) { /* logger indisponível */ }
   sair(1);
 });
 
@@ -576,12 +674,14 @@ function exibirAjuda() {
     --activate, -a            Força nova ativação no terminal
     --trocar-chave --key=UUID Troca a chave e avisa o serviço (administrador)
     --descobrir [--rede]      Lista as impressoras deste computador
+    --imprimir-teste --impressora=NOME [--linguagem=ZPL|EPL|TSPL]
+                              Imprime a etiqueta de teste sem passar pelo WMS
     --migrar [--de=PASTA]     Importa a configuração da versão 1.0.0/1.1.0
     --status, -s              Mostra a situação da configuração
     --reset                   Remove a configuração
     --install-service         Instala o serviço do Windows (administrador)
     --uninstall-service       Remove o serviço do Windows (administrador)
-    --json                    Saída em JSON (status, descobrir, migrar, trocar-chave)
+    --json                    Saída em JSON (status, descobrir, imprimir-teste, migrar, trocar-chave)
     --help, -h                Mostra esta ajuda
 `);
 }

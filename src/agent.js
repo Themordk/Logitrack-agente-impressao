@@ -344,8 +344,16 @@ class LogiTrackPrintAgent {
    * Processa um único job: renderiza template e envia para impressora.
    */
   async processarJob(job) {
-    const impressora = this.impressorasMap[job.impressora_id];
+    let impressora = this.impressorasMap[job.impressora_id];
     this.stats.jobsProcessados++;
+
+    // Impressora cadastrada no WMS depois que o agente iniciou: recarrega a
+    // lista antes de desistir do pedido.
+    if (!impressora) {
+      logger.info(`Impressora ${job.impressora_id} ainda não conhecida — recarregando a lista do WMS...`);
+      await this.recarregarConfiguracao();
+      impressora = this.impressorasMap[job.impressora_id];
+    }
 
     logger.info(`🖨️  Processando job ${job.id.substring(0, 8)}... → ${impressora?.nome || 'impressora desconhecida'} (tentativa ${job.tentativa})`);
 
@@ -518,13 +526,38 @@ class LogiTrackPrintAgent {
   iniciarReloadPeriodicoTemplates() {
     this.templatesReloadTimer = setInterval(() => {
       if (this.isRunning) {
-        this.recarregarTemplates().catch(err => {
-          logger.error(`Erro no reload periódico de templates: ${err.message}`);
+        this.recarregarConfiguracao({ forcar: true }).catch(err => {
+          logger.error(`Erro na recarga periódica: ${err.message}`);
         });
       }
     }, TEMPLATES_RELOAD_INTERVAL_MS);
 
     logger.debug(`Reload periódico de templates iniciado a cada ${TEMPLATES_RELOAD_INTERVAL_MS}ms`);
+  }
+
+  /**
+   * Recarrega impressoras e templates do WMS. Usada quando chega um pedido
+   * para uma impressora desconhecida (no máximo uma vez a cada 10 s) e na
+   * recarga periódica.
+   */
+  async recarregarConfiguracao({ forcar = false } = {}) {
+    const agora = Date.now();
+    if (!forcar && this.ultimaRecarga && agora - this.ultimaRecarga < 10000) return;
+    this.ultimaRecarga = agora;
+    try {
+      const antes = this.impressoras.length;
+      await this.carregarConfiguracao();
+      this.publicarImpressoras(estado.obter().impressoras.map((i) => ({ impressora_id: i.id, status: i.status })));
+      if (this.impressoras.length !== antes) {
+        logger.info(`Lista de impressoras atualizada: ${this.impressoras.length} impressora(s).`);
+      }
+    } catch (err) {
+      if (err instanceof AgenteDesativadoError) {
+        this.marcarDesativado();
+        return;
+      }
+      logger.warn(`Não foi possível recarregar a configuração: ${err.message}`);
+    }
   }
 
   /**

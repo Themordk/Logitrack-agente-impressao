@@ -1,8 +1,11 @@
 node_modules/
 dist/
 logs/
+data/
 .env
 *.exe
 config.encrypted
+config.encrypted.*
 config.json
+api-token
 *.log

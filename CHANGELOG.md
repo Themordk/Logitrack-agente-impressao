@@ -1,4 +1,51 @@
-# LogiTrack Print Agent — Changelog
+# CORE LogiTrack - Agente de impressão — Changelog
+
+## 1.2.0 — 2026-12-20 (Fase 1 do instalador: serviço pronto para ser instalado)
+
+### Novidades
+- **Serviço sobe sem chave:** sem configuração, o agente fica em `aguardando_ativacao`
+  e espera a chave pelo aplicativo, em vez de pedir no terminal ou encerrar.
+- **Interface local `127.0.0.1:17890`** para o aplicativo (fase 2): status, primeira
+  ativação, busca de impressoras, etiqueta de teste e recarga da configuração. Exige
+  token local; recusa pedidos de páginas da internet (`Origin`) e `Host` estranho.
+- **Busca de impressoras** (`--descobrir`, `/v1/impressoras/procurar`): Get-Printer e
+  Get-PrinterPort, sugestão de cadastro (REDE ou USB) e de linguagem pelo driver,
+  aviso para nomes proibidos e impressoras de perfil. Busca opcional da porta 9100
+  na rede local. Roda também ao iniciar e grava o resultado no log.
+- **Etiqueta de teste** em ZPL, EPL e TSPL.
+- **Proxy corporativo:** `PROXY_URL`, `HTTPS_PROXY` ou proxy WinHTTP do Windows, para
+  as chamadas HTTPS e o WebSocket do tempo real.
+- **Desativação no WMS:** ao receber `AGENT_NAO_AUTORIZADO`, para de buscar a fila,
+  mostra a fase `desativado` e confere de novo a cada 5 minutos.
+- **Troca de chave** com `--trocar-chave --key=UUID` (administrador), que avisa o
+  serviço em execução.
+
+### Mudanças
+- **Node 22** com `@yao-pkg/pkg` (o `pkg` original e o Node 18 foram descontinuados).
+- **Configuração e logs no ProgramData** (`C:\ProgramData\CORE LogiTrack\Agente de
+  impressao`), com permissões só para Sistema e Administradores. Gravar ao lado do
+  `.exe` falhava dentro de Program Files.
+- **Migração automática** da 1.1.0 (`config.encrypted`, renomeado depois de copiado)
+  e da 1.0.0 (`.env`, apagado depois de copiado, porque tinha a senha em texto puro).
+- Sem internet, o agente tenta de novo para sempre (10 s até 60 s entre tentativas),
+  em vez de desistir após 10 tentativas.
+- Nome exibido do serviço: "CORE LogiTrack - Agente de impressão". O nome interno
+  continua `LogiTrackPrintAgent`.
+
+### Segurança
+- Credenciais não passam mais por arquivo temporário em texto puro: vão ao DPAPI por
+  variável de ambiente e voltam pela saída padrão. Gravação atômica da configuração.
+- Fim dos `execSync` com texto montado em `config-store.js` e `service-install.js`:
+  tudo usa `execFile`/`execFileSync` com argumentos em lista e scripts PowerShell
+  fixos em `-EncodedCommand` (regra A25).
+- No Windows, se o DPAPI falhar, a configuração não é mais gravada só com ofuscação.
+
+### Testes e compilação
+- 39 testes automáticos (`npm test`): ciclo do agente, busca de impressoras, proxy (com proxy real
+  local para fetch e WebSocket), configuração, migração, interface local e etiqueta
+  de teste.
+- GitHub Actions: testes no Linux e no Windows, compilação do `.exe` numa máquina
+  Windows, conferência do executável e sha256 como artefato.
 
 ## 1.1.0 — 2026-11-15 (Plano Etiqueta de Volume, ações A25, A15, A28, A29)
 

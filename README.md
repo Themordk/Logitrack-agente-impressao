@@ -1,194 +1,129 @@
-# LogiTrack Print Agent
+# CORE LogiTrack - Agente de impressão
 
-Agent de impressão automatizada para o sistema WMS **CORE LogiTrack**.
+Serviço que recebe as etiquetas do WMS CORE LogiTrack e envia para as impressoras térmicas do computador onde está instalado. Roda como serviço do Windows, inicia junto com o computador e imprime mesmo sem ninguém conectado.
 
-Roda na rede local do cliente, conecta-se ao Supabase na nuvem, e envia etiquetas automaticamente para impressoras térmicas (Zebra, Argox, Elgin e compatíveis).
-
----
+Este repositório contém o serviço (Node.js). O aplicativo com janela e ícone na bandeja (Tauri) e o instalador entram na fase 2 do plano.
 
 ## Como funciona
 
+1. O WMS grava um pedido de impressão em `fila_impressao`.
+2. O agente recebe o aviso em tempo real (Realtime) ou na busca periódica (a cada 2 s).
+3. Monta a etiqueta na linguagem da impressora (ZPL, EPL ou TSPL) e envia por rede (porta 9100), compartilhamento do Windows ou spooler (USB).
+4. Informa o resultado ao WMS e manda um sinal de vida a cada 30 s.
+
+## Pastas
+
+| O quê | Windows (executável) | Desenvolvimento |
+| --- | --- | --- |
+| Programa | onde o instalador colocar o `.exe` | raiz do repositório |
+| Configuração criptografada (DPAPI) | `C:\ProgramData\CORE LogiTrack\Agente de impressao\config.encrypted` | `./data/` |
+| Logs (rotação diária, 20 MB por arquivo, 30 dias) | `...\Agente de impressao\logs\` | `./data/logs/` |
+| Token da interface local | `...\Agente de impressao\api-token` | `./data/` |
+| Última busca de impressoras | `...\Agente de impressao\impressoras-descobertas.json` | `./data/` |
+
+`LT_DATA_DIR` troca a pasta de dados (usado nos testes). A pasta do ProgramData fica com acesso só para Sistema e Administradores; Usuários leem apenas o token, a busca de impressoras e os logs.
+
+## Primeira ativação
+
+O agente nunca pede credenciais do Supabase: ele recebe uma **chave do agente** (UUID, uso único) gerada no WMS e chama a função `ativar-agent`, que devolve as credenciais. Elas são gravadas criptografadas.
+
+- **Pelo aplicativo** (fase 2): o serviço sobe sem chave, fica em `aguardando_ativacao` e o aplicativo envia a chave pela interface local.
+- **Pelo terminal**: dê dois cliques no `.exe` e cole a chave, ou use `--key=UUID`.
+- **Trocar a chave de um agente já ativado**: `LogiTrackPrintAgent.exe --trocar-chave --key=UUID --json`, como administrador. O comando avisa o serviço, que passa a usar a chave nova.
+
+## Comandos
+
 ```
-  NUVEM (Supabase)                    REDE LOCAL DO CLIENTE
-┌─────────────────┐                 ┌──────────────────────────┐
-│  Coletor (PWA)  │── INSERT ──►    │   LOGITRACK PRINT AGENT  │
-│  Painel (Web)   │  fila_impressao │                          │
-└─────────────────┘                 │  1. Lê fila (Realtime)   │
-                                    │  2. Renderiza ZPL/TSPL   │
-                                    │  3. Envia para impressora │
-                                    │  4. Reporta status        │
-                                    └──────┬────────┬──────────┘
-                                           │        │
-                                      ┌────▼──┐ ┌──▼────┐
-                                      │Zebra  │ │Argox  │
-                                      │(Receb)│ │(Exped)│
-                                      └───────┘ └───────┘
+LogiTrackPrintAgent.exe                         inicia o agente
+LogiTrackPrintAgent.exe --key=UUID              ativa e inicia
+LogiTrackPrintAgent.exe --trocar-chave --key=UUID [--json]
+LogiTrackPrintAgent.exe --descobrir [--rede] [--json]
+LogiTrackPrintAgent.exe --migrar [--de=PASTA] [--json]
+LogiTrackPrintAgent.exe --status [--json]
+LogiTrackPrintAgent.exe --reset
+LogiTrackPrintAgent.exe --install-service | --uninstall-service
 ```
 
----
+## Interface local (para o aplicativo)
 
-## Pré-requisitos
+HTTP em `127.0.0.1:17890` (`LT_API_PORTA` muda a porta). Todo pedido precisa do cabeçalho `X-LT-Token` com o conteúdo do arquivo `api-token`. Pedidos com cabeçalho `Origin` (páginas da internet) ou com `Host` diferente de `127.0.0.1`/`localhost` são recusados.
 
-- **Node.js 18+** (apenas para desenvolvimento — o build gera executável autônomo)
-- Impressora térmica conectada via **rede (porta 9100)** ou **USB**
-- Acesso à internet (HTTPS porta 443)
+| Rota | O que faz |
+| --- | --- |
+| `GET /v1/status` | fase, agente, impressoras, últimas impressões, proxy |
+| `POST /v1/ativar` `{ "chave": "UUID" }` | primeira ativação (recusada se já houver chave) |
+| `POST /v1/impressoras/procurar` `{ "rede": true }` | busca impressoras; `rede` também procura a porta 9100 na rede local |
+| `GET /v1/impressoras/descobertas` | resultado da última busca |
+| `POST /v1/impressoras/teste` `{ "impressoraId": "UUID" }` | imprime a etiqueta de teste |
+| `POST /v1/recarregar` | relê a configuração do disco (depois de `--trocar-chave`) |
 
----
+Fases em `status.fase`: `aguardando_ativacao`, `iniciando`, `conectado`, `sem_conexao`, `desativado`, `erro`.
 
-## Instalação para desenvolvimento
+## Migração das versões 1.0.0 e 1.1.0
+
+Na primeira execução sem configuração no ProgramData, o agente procura a configuração antiga na pasta do serviço `LogiTrackPrintAgent` registrado e na pasta do próprio `.exe`:
+
+- `config.encrypted` (1.1.0): copiado e renomeado para `config.encrypted.migrado-1.2.0`;
+- `.env` (1.0.0): copiado criptografado e **apagado**, porque guardava a senha em texto puro.
+
+A cópia é conferida antes de qualquer arquivo antigo ser mexido. Em desenvolvimento, a migração só roda com `--de=PASTA`.
+
+## Proxy corporativo
+
+Ordem de escolha: `PROXY_URL` na configuração → variável `HTTPS_PROXY` → proxy do Windows para serviços (`netsh winhttp show proxy`). O proxy do navegador de cada usuário não vale para serviços; quem administra a rede pode copiá-lo com `netsh winhttp import proxy source=ie`. Sem proxy, nada muda.
+
+## Desativação no WMS
+
+Quando o agente é desativado no WMS, as funções do banco respondem `AGENT_NAO_AUTORIZADO`. O agente para de buscar a fila, mostra a fase `desativado` e confere de novo a cada 5 minutos.
+
+## Desenvolvimento
 
 ```bash
-# 1. Clonar o repositório
-git clone <url-do-repo>
-cd logitrack-print-agent
-
-# 2. Instalar dependências
-npm install
-
-# 3. Configurar
-cp .env.example .env
-# Edite .env com as credenciais do cliente
-
-# 4. Executar
+npm ci
+npm test                 # testes (node:test)
+cp .env.exemplo .env     # opcional: credenciais de um agente de teste
 npm start
-
-# 5. Modo watch (reinicia ao salvar)
-npm run dev
 ```
 
----
+Requer Node.js 22.
 
-## Build (gerar executável)
+## Compilação
 
 ```bash
-# Windows (.exe)
-npm run build:win
-
-# Linux
+npm run build:win        # dist/LogiTrackPrintAgent.exe (Node 22, @yao-pkg/pkg)
 npm run build:linux
-
-# Ambos
-npm run build:all
 ```
 
-Os executáveis serão gerados em `dist/`.
+O GitHub Actions (`.github/workflows/agente.yml`) roda os testes no Linux e no Windows (com DPAPI e Get-Printer reais), compila o `.exe` numa máquina Windows, confere que ele abre e publica o arquivo com o sha256 como artefato.
 
----
+## Impressoras e linguagens
 
-## Instalação no cliente
+O agente imprime em **ZPL, EPL e TSPL**. Na busca de impressoras, a linguagem é sugerida pelo driver:
 
-### Windows
+| Driver | Sugestão |
+| --- | --- |
+| ZDesigner / Zebra | ZPL |
+| ZDesigner TLP 2844, LP 2844, GC420 (EPL) | EPL |
+| TSC (TTP, TDP, TE200/TE300) | TSPL |
+| Argox, Elgin e genéricos | o usuário confirma no cadastro |
 
-1. Copie `LogiTrackPrintAgent.exe` e `.env` para uma pasta
-2. Execute `scripts/install-windows.bat` como Administrador
-3. Edite `.env` com as credenciais
-4. Execute o `.exe` para testar
+## Funções do banco usadas
 
-### Linux
+| Função | Uso |
+| --- | --- |
+| `ativar-agent` (Edge Function) | ativação por chave |
+| `obter_config_impressao` | impressoras e templates |
+| `buscar_jobs_pendentes` | reservar pedidos da fila |
+| `obter_template_renderizado` | renderização no servidor (reserva) |
+| `atualizar_status_job` / `atualizar_status_jobs_batch` | resultado da impressão |
+| `registrar_heartbeat_agent` | sinal de vida e status das impressoras |
 
-1. Copie `logitrack-print-agent` e `.env` para o servidor
-2. Execute `sudo ./scripts/install-linux.sh`
-3. Edite `/opt/logitrack-print-agent/.env`
-4. `sudo systemctl start logitrack-print-agent`
+## Problemas comuns
 
----
-
-## Configuração (.env)
-
-| Variável | Descrição | Obrigatória |
-|----------|-----------|:-----------:|
-| `SUPABASE_URL` | URL do projeto Supabase | ✅ |
-| `SUPABASE_ANON_KEY` | Chave anon do Supabase | ✅ |
-| `AGENT_ID` | UUID do agent cadastrado no painel | ✅ |
-| `AGENT_EMAIL` | Email do usuário do agent no Supabase Auth | ✅ |
-| `AGENT_PASSWORD` | Senha do usuário do agent | ✅ |
-| `POLLING_INTERVAL_MS` | Intervalo de polling (default: 2000) | |
-| `HEARTBEAT_INTERVAL_MS` | Intervalo de heartbeat (default: 30000) | |
-| `PRINTER_CHECK_INTERVAL_MS` | Verificação de impressoras (default: 60000) | |
-| `JOBS_PER_CYCLE` | Jobs por ciclo de polling (default: 10) | |
-| `LOG_LEVEL` | Nível de log: debug, info, warn, error (default: info) | |
-| `LOG_DIR` | Diretório de logs (default: ./logs) | |
-
----
-
-## Arquitetura
-
-```
-src/
-├── index.js      → Ponto de entrada, lifecycle, retry
-├── config.js     → Carrega e valida .env
-├── logger.js     → Logging rotativo (winston)
-├── supabase.js   → Cliente Supabase, auth, RPC wrapper
-├── agent.js      → Classe principal: polling, heartbeat, realtime
-├── printer.js    → Comunicação com impressoras (TCP/USB)
-└── renderer.js   → Renderização de templates ZPL/TSPL
-```
-
-### Fluxo de execução
-
-1. **Inicialização**: autentica no Supabase, carrega config (impressoras + templates)
-2. **Polling** (a cada 2s): chama `buscar_jobs_pendentes()` — reserva jobs atomicamente
-3. **Realtime** (instantâneo): recebe INSERT na `fila_impressao` e processa imediatamente
-4. **Processamento**: renderiza template (ZPL) → envia para impressora (TCP/USB)
-5. **Report**: chama `atualizar_status_jobs_batch()` com resultado
-6. **Heartbeat** (a cada 30s): reporta status do agent e das impressoras
-
-### Resiliência
-
-- **Reconexão automática** se o Supabase desconectar
-- **Retry com limite** (max 3 tentativas por job, 10 retries fatais)
-- **Polling como fallback** se Realtime cair
-- **Logging rotativo** com arquivo separado para erros
-- **Graceful shutdown** via SIGINT/SIGTERM
-
----
-
-## RPCs utilizadas
-
-| RPC | Quem chama | Propósito |
-|-----|------------|-----------|
-| `obter_config_impressao` | Agent (init) | Carregar impressoras e templates |
-| `buscar_jobs_pendentes` | Agent (polling) | Reservar jobs pendentes |
-| `obter_template_renderizado` | Agent (fallback) | Renderizar template server-side |
-| `atualizar_status_job` | Agent (report) | Reportar resultado de um job |
-| `atualizar_status_jobs_batch` | Agent (report) | Reportar múltiplos resultados |
-| `registrar_heartbeat_agent` | Agent (heartbeat) | Manter status ONLINE |
-
----
-
-## Impressoras suportadas
-
-| Marca | Modelos | Conexão | Linguagem |
-|-------|---------|---------|-----------|
-| **Zebra** | ZD220, ZD420, ZD621, GK420t, GC420t | Rede/USB | ZPL |
-| **Argox** | OS-214plus, OS-2140, CP-2140 | Rede/USB | PPLA/ZPL |
-| **Elgin** | L42, L42Pro, L42DT | Rede/USB | PPLA/ZPL |
-| **Datamax** | E-Class, I-Class | Rede/USB | ZPL/DPL |
-| **TSC** | TTP-244, TE200 | Rede/USB | TSPL/ZPL |
-| **Qualquer** | Com suporte a porta 9100 | Rede | RAW |
-
----
-
-## Logs
-
-Os logs ficam no diretório `logs/` com rotação diária:
-
-```
-logs/
-├── agent-2026-07-27.log        ← Todos os eventos
-├── agent-error-2026-07-27.log  ← Apenas erros
-```
-
-Retenção padrão: 30 dias.
-
----
-
-## Troubleshooting
-
-| Problema | Causa provável | Solução |
-|----------|----------------|---------|
-| "Falha na autenticação" | Credenciais no .env incorretas | Verificar AGENT_EMAIL e AGENT_PASSWORD |
-| "Agent não encontrado" | AGENT_ID inválido | Verificar UUID no painel > Impressão > Agents |
-| "Timeout na porta 9100" | Impressora offline ou firewall | Verificar IP da impressora e regras de firewall |
-| "Nenhuma impressora vinculada" | Agent sem impressoras | Cadastrar impressoras no painel e vincular ao agent |
-| Agent fica OFFLINE no painel | Processo não está rodando | Verificar se o serviço está ativo |
+| Sintoma | Causa provável | O que fazer |
+| --- | --- | --- |
+| Fase `sem_conexao` | sem internet, proxy ou firewall | conferir saída HTTPS 443 e o proxy do Windows |
+| Fase `desativado` | agente desativado no WMS | reativar no WMS |
+| "Porta 17890 ocupada" | já existe um agente rodando | usar o serviço já instalado |
+| Impressora não aparece na busca | impressora de rede ligada só ao perfil do usuário | cadastrar pelo IP, porta 9100 |
+| "Timeout na porta 9100" | impressora desligada ou IP errado | conferir IP e cabo de rede |

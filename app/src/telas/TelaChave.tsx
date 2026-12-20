@@ -83,7 +83,7 @@ export function TelaChave({ modo, versao, computador, nomeAgenteAtual, aoAtivar,
           <p className="mt-2 max-w-md text-body text-muted-foreground">
             {trocar
               ? `Este computador está ligado ao agente ${nomeAgenteAtual || 'atual'}. Com a nova chave, as etiquetas passam a vir do agente dela. O Windows vai pedir permissão de administrador.`
-              : 'Copie a chave no WMS, em Configurações de Impressão › Agents. Cada chave ativa um computador.'}
+              : 'Copie a chave no WMS, em Configurações › Impressão › Agentes. Cada chave ativa um computador.'}
           </p>
 
           <label htmlFor="chave" className="mt-8 block text-body-sm font-medium text-foreground">Chave do agente</label>
@@ -127,7 +127,7 @@ export function TelaChave({ modo, versao, computador, nomeAgenteAtual, aoAtivar,
 
           {ajuda && (
             <div className="mt-4 max-w-lg rounded-lg border border-border bg-card p-4 text-body-sm text-muted-foreground">
-              <p>No WMS, abra Configurações de Impressão › Agents, encontre o agente deste computador e, na coluna Chave API, use Copiar chave API.</p>
+              <p>No WMS, abra Configurações › Impressão › Agentes, encontre o agente deste computador e, na coluna Chave do agente, use Copiar chave.</p>
               <p className="mt-2">Se a chave já ativou outro computador ou venceu (vale 72 horas), use Regenerar chave e copie a nova.</p>
             </div>
           )}

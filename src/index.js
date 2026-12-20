@@ -45,6 +45,10 @@ const FLAG_KEY = valor('--key=');
 const PASTA_MIGRACAO = valor('--de=');
 
 const TERMINAL = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+// Há uma janela de console (mesmo que a entrada não seja interativa)
+const CONSOLE = Boolean(process.stdout.isTTY || process.stderr.isTTY || process.stdin.isTTY);
+// Aberto com duplo clique: janela de console e nenhum argumento
+const DUPLO_CLIQUE = CONSOLE && args.length === 0;
 
 function imprimirJson(objeto) {
   process.stdout.write(`${JSON.stringify(objeto, null, 2)}\n`);
@@ -91,7 +95,8 @@ const { ativarAgent, solicitarChaveApi, mensagemAtivacao } = require('./activati
 const { existeConfig, removerConfig, getConfigPath, carregarConfig } = require('./config-store');
 const { iniciarApiLocal, obterToken } = require('./api-local');
 const { procurarImpressoras, ultimaBusca } = require('./descoberta');
-const { protegerPastaDados, liberarLeitura } = require('./acl');
+const { protegerPastaDados, liberarLeitura, ehElevado } = require('./acl');
+const path = require('path');
 const { PASTA_DADOS, ARQUIVO_TOKEN_API, ARQUIVO_DESCOBERTA } = require('./paths');
 
 const ESPERA_DESATIVADO_MS = 5 * 60 * 1000;
@@ -120,7 +125,25 @@ async function main() {
 }
 
 async function iniciarModoAgente() {
-  if (TERMINAL) exibirBanner();
+  if (CONSOLE) exibirBanner();
+
+  const elevado = ehElevado();
+  logger.info(`Execução: console=${CONSOLE} entrada interativa=${TERMINAL} administrador=${elevado} logs=${logger.pastaLogs || 'só no console'}`);
+
+  // Duplo clique sem permissão de administrador: pede a permissão ao
+  // Windows (UAC) e abre de novo, já elevado. A pasta do ProgramData e o
+  // serviço exigem administrador.
+  if (DUPLO_CLIQUE && process.pkg && os.platform() === 'win32' && !elevado) {
+    console.log('  Este programa precisa de permissão de administrador.');
+    console.log('  Confirme na janela do Windows que vai aparecer.\n');
+    if (await relancarComoAdministrador()) {
+      saindo = true;
+      return setTimeout(() => process.exit(0), 300);
+    }
+    console.error('  A permissão de administrador não foi concedida.');
+    console.error('  Clique com o botão direito no programa e escolha "Executar como administrador".');
+    return sair(1);
+  }
 
   logger.info(`CORE LogiTrack - Agente de impressão ${config.version} · pasta de dados: ${PASTA_DADOS}`);
   if (relatorioMigracao && relatorioMigracao.migrado) {
@@ -480,8 +503,6 @@ function executarReset() {
 // 7. ENCERRAMENTO
 // ============================================================
 
-// Aberto com duplo clique: terminal e nenhum argumento
-const DUPLO_CLIQUE = TERMINAL && args.length === 0;
 let saindo = false;
 
 function sair(codigo) {
@@ -491,9 +512,14 @@ function sair(codigo) {
   // Com duplo clique, a janela do Windows fecharia antes de a pessoa ler o
   // erro. Mantém aberta até apertar Enter.
   if (DUPLO_CLIQUE && codigo !== 0) {
+    if (logger.pastaLogs) console.error(`\n  Log desta execução: ${logger.pastaLogs}`);
     console.error('\n  Pressione Enter para fechar esta janela.');
-    process.stdin.resume();
-    process.stdin.once('data', () => process.exit(codigo));
+    // Se a entrada não for interativa, fecha sozinha depois de 2 minutos
+    setTimeout(() => process.exit(codigo), 120000);
+    try {
+      process.stdin.resume();
+      process.stdin.once('data', () => process.exit(codigo));
+    } catch (_) { /* sem entrada: espera o tempo acima */ }
     return;
   }
 
@@ -509,12 +535,37 @@ async function shutdown(sinal) {
   sair(0);
 }
 
+/**
+ * Abre este mesmo executável de novo, com permissão de administrador (UAC).
+ * Devolve false se a pessoa recusar ou o Windows não permitir.
+ */
+async function relancarComoAdministrador() {
+  const { executar } = require('./powershell');
+  const r = await executar(
+    "$ErrorActionPreference = 'Stop'\nStart-Process -FilePath $env:LT_EXE -WorkingDirectory $env:LT_DIR -Verb RunAs",
+    { env: { LT_EXE: process.execPath, LT_DIR: path.dirname(process.execPath) }, timeout: 120000 }
+  );
+  if (!r.ok) logger.warn(`Elevação recusada ou falhou: ${r.stderr || r.erro}`);
+  return r.ok;
+}
+
+// Se nada mais mantiver o processo vivo, a janela fecharia calada. Com
+// duplo clique, explica o motivo e espera.
+process.on('beforeExit', () => {
+  if (DUPLO_CLIQUE && !saindo) {
+    const e = estado.obter();
+    console.error(`\n  O agente parou${e.mensagem ? `: ${e.mensagem}` : '.'}`);
+    logger.warn(`Processo sem tarefas ativas (fase: ${e.fase}).`);
+    sair(1);
+  }
+});
+
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 process.on('uncaughtException', (err) => {
   // Estado desconhecido: encerra e deixa o serviço (NSSM) reiniciar em 10 s.
-  if (TERMINAL) console.error(`\n  Erro inesperado: ${err.message}`);
+  if (CONSOLE) console.error(`\n  Erro inesperado: ${err.message}`);
   try {
     logger.error(`Erro não capturado: ${err.message}`);
     logger.error(err.stack);

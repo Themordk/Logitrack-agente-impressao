@@ -13,20 +13,31 @@ const path = require('path');
 const fs = require('fs');
 const { config } = require('./config');
 
-// Garante que o diretório de logs existe. Quem roda sem permissão de
-// gravação na pasta de dados (ex.: --status como usuário comum) segue só
-// com o console.
-// No Windows, fs.accessSync não confere as permissões (ACL) da pasta: o
-// único teste confiável é gravar e apagar um arquivo de verdade.
-let podeGravar = true;
-try {
-  fs.mkdirSync(config.logDir, { recursive: true });
-  const teste = path.join(config.logDir, `.teste-gravacao-${process.pid}`);
-  fs.writeFileSync(teste, '');
-  fs.unlinkSync(teste);
-} catch (_) {
-  podeGravar = false;
+// Escolhe onde gravar os logs. No Windows, fs.accessSync não confere as
+// permissões (ACL) da pasta: o único teste confiável é gravar e apagar um
+// arquivo de verdade. Se a pasta principal não aceitar, usa a reserva no
+// perfil do usuário; se nenhuma aceitar, segue só com o console.
+const { PASTA_LOGS_RESERVA } = require('./paths');
+
+function aceitaGravacao(pasta) {
+  try {
+    fs.mkdirSync(pasta, { recursive: true });
+    const teste = path.join(pasta, `.teste-gravacao-${process.pid}`);
+    fs.writeFileSync(teste, '');
+    fs.unlinkSync(teste);
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
+
+let pastaLogs = null;
+if (aceitaGravacao(config.logDir)) {
+  pastaLogs = config.logDir;
+} else if (aceitaGravacao(PASTA_LOGS_RESERVA)) {
+  pastaLogs = PASTA_LOGS_RESERVA;
+}
+const podeGravar = Boolean(pastaLogs);
 
 const logFormat = winston.format.combine(
   winston.format.timestamp({ format: 'YYYY-MM-DD HH:mm:ss.SSS' }),
@@ -53,7 +64,7 @@ if (podeGravar) {
   const arquivos = [
     // Arquivo rotativo diário — todos os níveis
     new DailyRotateFile({
-      dirname: config.logDir,
+      dirname: pastaLogs,
       filename: 'agent-%DATE%.log',
       datePattern: 'YYYY-MM-DD',
       maxFiles: config.logMaxFiles,
@@ -61,7 +72,7 @@ if (podeGravar) {
     }),
     // Arquivo separado para erros
     new DailyRotateFile({
-      dirname: config.logDir,
+      dirname: pastaLogs,
       filename: 'agent-error-%DATE%.log',
       datePattern: 'YYYY-MM-DD',
       maxFiles: config.logMaxFiles,
@@ -86,5 +97,8 @@ const logger = winston.createLogger({
   format: logFormat,
   transports,
 });
+
+// Onde os logs estão sendo gravados (null = só no console)
+logger.pastaLogs = pastaLogs;
 
 module.exports = logger;

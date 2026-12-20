@@ -360,7 +360,12 @@ function acoesApi() {
 
     async procurar({ rede }) {
       try {
-        const r = await procurarImpressoras({ rede });
+        // Junto com a busca no Windows, relê do WMS quais estão cadastradas e
+        // ativas, para a tela não mostrar uma impressora já desativada.
+        const [r] = await Promise.all([
+          procurarImpressoras({ rede }),
+          agent && agent.isRunning ? agent.recarregarConfiguracao({ forcar: true }).catch(() => {}) : null,
+        ]);
         liberarLeitura(ARQUIVO_DESCOBERTA);
         logger.info(`Busca de impressoras pelo aplicativo: ${r.impressoras.length} encontrada(s)${rede ? ', com busca na rede' : ''}`);
         return { ok: true, ...r };

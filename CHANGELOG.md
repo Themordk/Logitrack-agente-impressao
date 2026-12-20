@@ -26,6 +26,10 @@
   impressora ao WMS ligada a este agente (`POST /v1/impressoras/cadastrar` →
   `rpc_agente_cadastrar_impressora`), e Imprimir teste confere na hora. Com o WMS sem a função, o
   aplicativo orienta a cadastrar em Configurações de Impressão.
+- **Impressora desativada no WMS some do agente:** o cadastro é relido a cada 1 minuto (antes, 5),
+  ao procurar impressoras e antes de Imprimir teste; com a política `impressora_select_agente` no WMS,
+  chega na hora pelo Realtime. Teste de impressora desativada avisa e não imprime. O log só registra a
+  lista de impressoras e templates quando ela muda.
 - **`--imprimir-teste --impressora=NOME [--linguagem=EPL]`** imprime a etiqueta de
   teste direto no Windows, sem o WMS.
 

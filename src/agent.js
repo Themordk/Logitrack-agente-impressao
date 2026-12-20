@@ -22,7 +22,9 @@ const logger = require('./logger');
 const os = require('os');
 
 // Intervalo de recarga periódica de templates (safety net caso o Realtime caia)
-const TEMPLATES_RELOAD_INTERVAL_MS = 5 * 60 * 1000; // 5 minutos
+// Impressoras e templates relidos do WMS a cada minuto (rede de segurança do
+// Realtime: impressora desativada ou trocada de agente some da lista em até 1 min)
+const TEMPLATES_RELOAD_INTERVAL_MS = 60 * 1000;
 
 // Código devolvido pelas RPCs quando o agente foi desativado no WMS
 // (ou quando a sessão não pertence a ele): ver _fn_agent_autorizado.
@@ -60,6 +62,7 @@ class LogiTrackPrintAgent {
     this.printerCheckTimer = null;
     this.realtimeChannel = null;
     this.templatesChannel = null;         // Canal Realtime para etiqueta_template
+    this.impressorasChannel = null;       // Canal Realtime para impressora (deste agente)
     this.templatesReloadTimer = null;     // Timer de recarga periódica de templates
     this.stats = {
       jobsProcessados: 0,
@@ -113,6 +116,7 @@ class LogiTrackPrintAgent {
       this.iniciarVerificacaoImpressoras();
       this.iniciarRealtime();
       this.iniciarRealtimeTemplates();
+      this.iniciarRealtimeImpressoras();
       this.iniciarReloadPeriodicoTemplates();
 
       estado.definirFase('conectado');
@@ -123,7 +127,7 @@ class LogiTrackPrintAgent {
       logger.info(`  Templates: ${this.templates.length}`);
       logger.info(`  Polling: a cada ${config.pollingIntervalMs}ms`);
       logger.info(`  Heartbeat: a cada ${config.heartbeatIntervalMs}ms`);
-      logger.info(`  Recarga de templates: a cada ${TEMPLATES_RELOAD_INTERVAL_MS}ms`);
+      logger.info(`  Recarga de impressoras e templates: a cada ${TEMPLATES_RELOAD_INTERVAL_MS / 1000}s`);
       logger.info('═══════════════════════════════════════════════════');
     } catch (err) {
       logger.error(`Erro fatal ao iniciar o agent: ${err.message}`);
@@ -159,6 +163,7 @@ class LogiTrackPrintAgent {
     this.cliente = null;
     this.realtimeChannel = null;
     this.templatesChannel = null;
+    this.impressorasChannel = null;
 
     logger.info(`Agent parado. Estatísticas da sessão:`);
     logger.info(`  Jobs processados: ${this.stats.jobsProcessados}`);
@@ -204,8 +209,13 @@ class LogiTrackPrintAgent {
     // Atualizar cache do renderer
     atualizarCacheTemplates(this.templates);
 
+    // A lista é relida a cada minuto: só registra no log quando muda.
+    const assinatura = JSON.stringify(this.impressoras.map((i) => [i.id, i.nome, i.tipo_conexao, i.endereco_ip, i.porta, i.nome_sistema, i.linguagem]).sort());
+    if (assinatura === this.assinaturaImpressoras) return;
+    this.assinaturaImpressoras = assinatura;
+
     if (this.impressoras.length === 0) {
-      logger.warn('⚠️  Nenhuma impressora vinculada a este agent. Cadastre impressoras no painel.');
+      logger.warn('⚠️  Nenhuma impressora ativa vinculada a este agente no WMS.');
     }
 
     for (const imp of this.impressoras) {
@@ -316,9 +326,14 @@ class LogiTrackPrintAgent {
    * @returns {Promise<{ ok: boolean, codigo?: string, mensagem: string }>}
    */
   async imprimirTeste(impressoraId) {
+    // Confere no WMS antes: a impressora pode ter sido desativada agora há pouco.
+    await this.recarregarConfiguracao({ forcar: true });
     const impressora = this.impressorasMap[impressoraId];
     if (!impressora) {
-      return { ok: false, status: 404, codigo: 'IMPRESSORA_NAO_ENCONTRADA', mensagem: 'Impressora não encontrada neste agente.' };
+      return {
+        ok: false, status: 404, codigo: 'IMPRESSORA_INATIVA',
+        mensagem: 'Esta impressora não está mais ativa para este agente no WMS. Confira em Configurações de Impressão.',
+      };
     }
     const comando = gerarEtiquetaTeste(impressora.linguagem, {
       impressora: impressora.nome,
@@ -564,8 +579,42 @@ class LogiTrackPrintAgent {
   // ============================================================
 
   /**
-   * Safety net caso o Realtime caia: recarrega templates a cada 5 minutos.
-   * Não substitui o Realtime, apenas complementa para casos de falha de canal.
+   * Impressora criada, alterada ou desativada no WMS para este agente:
+   * relê a lista na hora. Depende da política impressora_select_agente
+   * (o usuário do agente não é um usuário do WMS); sem ela o canal conecta,
+   * mas não recebe nada, e vale a recarga de 1 minuto.
+   */
+  iniciarRealtimeImpressoras() {
+    try {
+      const supabase = this.cliente || getClient();
+      if (!supabase || !config.agentId) return;
+      this.impressorasChannel = supabase
+        .channel('impressora_agent')
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'impressora', filter: `agent_id=eq.${config.agentId}` },
+          (payload) => {
+            if (!this.isRunning) return;
+            const nome = payload.new?.nome || payload.old?.nome || '';
+            logger.info(`🔄 Impressora ${nome} alterada no WMS — recarregando a lista...`);
+            this.recarregarConfiguracao({ forcar: true }).catch((err) => {
+              logger.error(`Erro ao recarregar impressoras via Realtime: ${err.message}`);
+            });
+          }
+        )
+        .subscribe((status) => {
+          if (status === 'SUBSCRIBED') logger.info('📡 Realtime de impressoras conectado');
+          else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            logger.warn('⚠️  Realtime de impressoras indisponível — a recarga de 1 minuto continua');
+          }
+        });
+    } catch (err) {
+      logger.warn(`Realtime de impressoras não disponível: ${err.message}. A recarga de 1 minuto continua.`);
+    }
+  }
+
+  /**
+   * Rede de segurança do Realtime: relê impressoras e templates a cada minuto.
    */
   iniciarReloadPeriodicoTemplates() {
     this.templatesReloadTimer = setInterval(() => {

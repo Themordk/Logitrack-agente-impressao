@@ -27,7 +27,12 @@ function simular(caminho, exportacoes) {
   require.cache[resolvido] = { id: resolvido, filename: resolvido, loaded: true, exports: exportacoes };
 }
 
-const canal = () => ({ on() { return this; }, subscribe() { return this; } });
+const canaisAbertos = [];
+const canal = (nome) => {
+  const c = { nome, filtros: [], callbacks: [], on(_t, filtro, cb) { this.filtros.push(filtro); this.callbacks.push(cb); return this; }, subscribe() { return this; } };
+  canaisAbertos.push(c);
+  return c;
+};
 simular('../src/supabase', {
   initSupabase: async () => {
     await new Promise((r) => setTimeout(r, atrasoInit));
@@ -100,7 +105,7 @@ test('etiqueta de teste usa a linguagem da impressora e entra no histórico', as
   assert.match(enviados.at(-1).comando, /\r\nP1\r\n$/); // EPL
   assert.strictEqual(estado.obter().ultimasImpressoes[0].teste, true);
   const inexistente = await a.imprimirTeste('nao-existe');
-  assert.strictEqual(inexistente.codigo, 'IMPRESSORA_NAO_ENCONTRADA');
+  assert.strictEqual(inexistente.codigo, 'IMPRESSORA_INATIVA');
   await a.parar();
 });
 
@@ -145,5 +150,42 @@ test('cadastro: recusa do WMS e WMS sem a função viram mensagens claras', asyn
   assert.strictEqual(r.codigo, 'FUNCAO_INDISPONIVEL');
   assert.match(r.mensagem, /Configurações de Impressão/);
   delete falhasRpc.rpc_agente_cadastrar_impressora;
+  await a.parar();
+});
+
+test('impressora desativada no WMS: some da lista e o teste avisa sem imprimir', async () => {
+  const a = new Agente();
+  await a.iniciar();
+  const antes = respostas.obter_config_impressao;
+  assert.ok(a.impressorasMap.imp1);
+  // desativada no WMS: a configuração deixa de trazer a impressora
+  respostas.obter_config_impressao = { ...antes, impressoras: [] };
+  enviados.length = 0;
+  const r = await a.imprimirTeste('imp1');
+  assert.deepStrictEqual([r.ok, r.codigo], [false, 'IMPRESSORA_INATIVA']);
+  assert.strictEqual(enviados.length, 0, 'não pode mandar para a impressora');
+  assert.deepStrictEqual(estado.obter().impressoras, []);
+  respostas.obter_config_impressao = antes;
+  await a.parar();
+});
+
+test('Realtime de impressoras: canal só deste agente e recarga ao receber mudança', async (t) => {
+  const { config } = require('../src/config');
+  const idAntes = config.agentId;
+  config.agentId = 'ag-teste';
+  canaisAbertos.length = 0;
+  const a = new Agente();
+  t.after(async () => { config.agentId = idAntes; await a.parar(); });
+  await a.iniciar();
+  const c = canaisAbertos.find((x) => x.nome === 'impressora_agent');
+  assert.ok(c, 'deveria abrir o canal de impressoras');
+  assert.strictEqual(c.filtros[0].table, 'impressora');
+  assert.strictEqual(c.filtros[0].filter, 'agent_id=eq.ag-teste');
+  const antes = respostas.obter_config_impressao;
+  respostas.obter_config_impressao = { ...antes, impressoras: [] };
+  c.callbacks[0]({ eventType: 'UPDATE', new: { nome: 'Zebra Teste', ativo: false } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(a.impressorasMap.imp1, undefined);
+  respostas.obter_config_impressao = antes;
   await a.parar();
 });

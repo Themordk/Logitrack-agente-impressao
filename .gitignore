@@ -1,0 +1,8 @@
+node_modules/
+dist/
+logs/
+.env
+*.exe
+config.encrypted
+config.json
+*.log

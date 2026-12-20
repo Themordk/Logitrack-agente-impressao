@@ -1,0 +1,50 @@
+{
+  "name": "logitrack-print-agent",
+  "version": "1.1.0",
+  "description": "Agent de impressão automatizada para CORE LogiTrack WMS",
+  "main": "src/index.js",
+  "bin": {
+    "logitrack-print-agent": "src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "build:win": "pkg . --targets node18-win-x64 --output dist/LogiTrackPrintAgent.exe --compress GZip",
+    "build:linux": "pkg . --targets node18-linux-x64 --output dist/logitrack-print-agent --compress GZip",
+    "build:all": "pkg . --targets node18-win-x64,node18-linux-x64 --out-path dist/ --compress GZip",
+    "activate": "node src/index.js --activate",
+    "status": "node src/index.js --status",
+    "reset": "node src/index.js --reset"
+  },
+  "pkg": {
+    "assets": [
+      "src/**/*.js",
+      "src/**/*.ps1",
+      "node_modules/@supabase/**/*",
+      "node_modules/dotenv/**/*",
+      "node_modules/winston/**/*",
+      "node_modules/winston-daily-rotate-file/**/*",
+      "node_modules/ws/**/*"
+    ],
+    "scripts": [
+      "src/**/*.js"
+    ],
+    "outputPath": "dist"
+  },
+  "keywords": ["logitrack", "wms", "print", "thermal", "zpl", "agent"],
+  "author": "CORE LogiTrack",
+  "license": "PROPRIETARY",
+  "dependencies": {
+    "@supabase/supabase-js": "^2.49.0",
+    "dotenv": "^16.4.0",
+    "ws": "^8.18.0",
+    "winston": "^3.14.0",
+    "winston-daily-rotate-file": "^5.0.0"
+  },
+  "devDependencies": {
+    "pkg": "^5.8.1"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

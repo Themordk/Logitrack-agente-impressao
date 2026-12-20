@@ -1,369 +1,593 @@
 /**
- * LOGITRACK PRINT AGENT — Ponto de Entrada
+ * LOGITRACK PRINT AGENT — Ponto de entrada
  *
- * Inicializa o agent e gerencia o ciclo de vida:
- * - Detecta se precisa ativação (primeiro uso)
- * - Suporta flags de linha de comando (--activate, --reset, --status)
- * - Valida configuração
- * - Inicia o agent
- * - Trata sinais de shutdown (SIGINT, SIGTERM)
- * - Reconnect automático em caso de erro fatal
+ * Modos de uso:
+ *
+ *   Serviço (sem argumentos, sem terminal — como o NSSM inicia):
+ *     - migra a configuração da 1.0.0/1.1.0, se houver;
+ *     - abre a interface local 127.0.0.1:17890 para o aplicativo;
+ *     - sem chave: fica aguardando a ativação pelo aplicativo;
+ *     - com chave: conecta ao WMS e processa a fila. Sem internet, tenta de
+ *       novo sozinho (10 s, 20 s ... até 60 s) e nunca desiste;
+ *     - desativado no WMS: para de buscar a fila e confere a cada 5 minutos.
+ *
+ *   Terminal (duplo clique no .exe): igual, mas pede a chave no terminal
+ *   se ainda não houver uma.
+ *
+ *   Comandos (executam e saem):
+ *     --status [--json]                 situação da configuração
+ *     --descobrir [--rede] [--json]     lista as impressoras deste computador
+ *     --migrar [--de=PASTA] [--json]    importa a configuração antiga
+ *     --trocar-chave --key=UUID [--json]  ativa com outra chave (administrador)
+ *     --reset                           remove a configuração
+ *     --install-service / --uninstall-service
  */
 
+const args = process.argv.slice(2);
+const tem = (...flags) => flags.some((f) => args.includes(f));
+const valor = (prefixo) => {
+  const a = args.find((x) => x.startsWith(prefixo));
+  return a ? a.slice(prefixo.length) : null;
+};
+
+const FLAG_HELP = tem('--help', '-h');
+const FLAG_STATUS = tem('--status', '-s');
+const FLAG_RESET = tem('--reset');
+const FLAG_INSTALL_SERVICE = tem('--install-service');
+const FLAG_UNINSTALL_SERVICE = tem('--uninstall-service');
+const FLAG_ACTIVATE = tem('--activate', '-a');
+const FLAG_TROCAR_CHAVE = tem('--trocar-chave', '--somente-ativar');
+const FLAG_DESCOBRIR = tem('--descobrir');
+const FLAG_REDE = tem('--rede');
+const FLAG_MIGRAR = tem('--migrar');
+const FLAG_JSON = tem('--json');
+const FLAG_KEY = valor('--key=');
+const PASTA_MIGRACAO = valor('--de=');
+
+const TERMINAL = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+
+function imprimirJson(objeto) {
+  process.stdout.write(`${JSON.stringify(objeto, null, 2)}\n`);
+}
+
+// ============================================================
+// 1. MIGRAÇÃO — antes de carregar a configuração
+// ============================================================
+
+let relatorioMigracao = null;
+if (!FLAG_HELP) {
+  try {
+    const { migrarSeNecessario } = require('./migracao');
+    relatorioMigracao = migrarSeNecessario({ pastaOrigem: PASTA_MIGRACAO });
+  } catch (err) {
+    relatorioMigracao = { migrado: false, motivo: 'erro', erro: err.message };
+  }
+}
+
+if (FLAG_MIGRAR) {
+  const ok = relatorioMigracao && (relatorioMigracao.migrado || ['ja_configurado', 'nada_encontrado'].includes(relatorioMigracao.motivo));
+  if (FLAG_JSON) {
+    imprimirJson({ ok: Boolean(ok), ...relatorioMigracao });
+  } else {
+    console.log(descreverMigracao(relatorioMigracao));
+  }
+  process.exit(ok ? 0 : 1);
+}
+
+// ============================================================
+// 2. MÓDULOS (dependem da configuração já migrada)
+// ============================================================
+
+const os = require('os');
+const http = require('http');
+const fs = require('fs');
 const { config, validateConfig, precisaAtivacao, recarregarConfig } = require('./config');
 const logger = require('./logger');
+const estado = require('./estado');
+const proxy = require('./proxy');
 const LogiTrackPrintAgent = require('./agent');
-const { ativarAgent, solicitarChaveApi } = require('./activation');
-const { existeConfig, removerConfig, getConfigPath } = require('./config-store');
+const { AgenteDesativadoError } = LogiTrackPrintAgent;
+const { ativarAgent, solicitarChaveApi, mensagemAtivacao } = require('./activation');
+const { existeConfig, removerConfig, getConfigPath, carregarConfig } = require('./config-store');
+const { iniciarApiLocal, obterToken } = require('./api-local');
+const { procurarImpressoras, ultimaBusca } = require('./descoberta');
+const { protegerPastaDados, liberarLeitura } = require('./acl');
+const { PASTA_DADOS, ARQUIVO_TOKEN_API, ARQUIVO_DESCOBERTA } = require('./paths');
 
-// Intervalo de retry em caso de erro fatal (30 segundos)
-const RETRY_INTERVAL_MS = 30000;
-// Máximo de retries consecutivos antes de parar
-const MAX_RETRIES = 10;
+const ESPERA_DESATIVADO_MS = 5 * 60 * 1000;
 
 let agent = null;
-let retryCount = 0;
+let servidorApi = null;
+let tentativas = 0;
+let timerNovaTentativa = null;
+let ativando = false;
+let reiniciando = false;
 
 // ============================================================
-// FLAGS DE LINHA DE COMANDO
-// ============================================================
-
-const args = process.argv.slice(2);
-const FLAG_ACTIVATE = args.includes('--activate') || args.includes('-a');
-const FLAG_RESET = args.includes('--reset');
-const FLAG_STATUS = args.includes('--status') || args.includes('-s');
-const FLAG_INSTALL_SERVICE = args.includes('--install-service');
-const FLAG_UNINSTALL_SERVICE = args.includes('--uninstall-service');
-const FLAG_HELP = args.includes('--help') || args.includes('-h');
-
-// Extrair chave_api do argumento --key=UUID
-const keyArg = args.find((a) => a.startsWith('--key='));
-const FLAG_KEY = keyArg ? keyArg.split('=')[1] : null;
-
-// ============================================================
-// FUNÇÃO PRINCIPAL
+// 3. FLUXO PRINCIPAL
 // ============================================================
 
 async function main() {
-  // Ajuda
-  if (FLAG_HELP) {
-    exibirAjuda();
-    process.exit(0);
+  if (FLAG_HELP) { exibirAjuda(); return sair(0); }
+  if (FLAG_STATUS) { exibirStatus(); return sair(0); }
+  if (FLAG_RESET) { executarReset(); return sair(0); }
+  if (FLAG_INSTALL_SERVICE) { await require('./service-install').instalarServico(); return sair(0); }
+  if (FLAG_UNINSTALL_SERVICE) { await require('./service-install').desinstalarServico(); return sair(0); }
+  if (FLAG_DESCOBRIR) { return sair(await executarDescoberta()); }
+  if (FLAG_TROCAR_CHAVE) { return sair(await executarTrocaDeChave()); }
+
+  await iniciarModoAgente();
+}
+
+async function iniciarModoAgente() {
+  if (TERMINAL) exibirBanner();
+
+  logger.info(`CORE LogiTrack - Agente de impressão ${config.version} · pasta de dados: ${PASTA_DADOS}`);
+  if (relatorioMigracao && relatorioMigracao.migrado) {
+    logger.info(descreverMigracao(relatorioMigracao));
+  } else if (relatorioMigracao && relatorioMigracao.motivo && !['ja_configurado', 'nada_encontrado'].includes(relatorioMigracao.motivo)) {
+    logger.error(descreverMigracao(relatorioMigracao));
   }
+  estado.definir('migracao', relatorioMigracao && relatorioMigracao.migrado ? relatorioMigracao : null);
 
-  // Status
-  if (FLAG_STATUS) {
-    exibirStatus();
-    process.exit(0);
-  }
+  const protecao = protegerPastaDados();
+  if (!protecao.ok) logger.debug(`Permissões da pasta de dados não ajustadas: ${protecao.erro}`);
 
-  // Reset (apagar configuração para reativar)
-  if (FLAG_RESET) {
-    await executarReset();
-    process.exit(0);
-  }
+  estado.definir('proxy', proxy.descrever(proxy.obterProxy(config.proxyUrl)));
 
-  // Instalar como serviço Windows
-  if (FLAG_INSTALL_SERVICE) {
-    await executarInstalacaoServico();
-    process.exit(0);
-  }
+  await abrirInterfaceLocal();
 
-  // Desinstalar serviço Windows
-  if (FLAG_UNINSTALL_SERVICE) {
-    await executarDesinstalacaoServico();
-    process.exit(0);
-  }
-
-  // Banner
-  exibirBanner();
-
-  // Verificar se precisa ativação
-  if (precisaAtivacao() || FLAG_ACTIVATE) {
-    const sucesso = await executarAtivacao();
-    if (!sucesso) {
-      process.exit(1);
+  const querAtivar = precisaAtivacao() || FLAG_ACTIVATE || Boolean(FLAG_KEY);
+  if (querAtivar && (FLAG_KEY || TERMINAL)) {
+    const ativou = await ativarPeloTerminal();
+    if (ativou) {
+      recarregarConfig();
+    } else if (TERMINAL) {
+      return sair(1);
     }
-    // Recarregar config após ativação
-    recarregarConfig();
   }
 
-  // Validar configuração
-  const errors = validateConfig();
-  if (errors.length > 0) {
-    console.error('');
-    console.error('  ❌ Erro de configuração:');
-    console.error('');
-    for (const err of errors) {
-      console.error(`     • ${err}`);
-    }
-    console.error('');
-
-    if (config.configSource === 'dotenv') {
-      console.error('  Verifique o arquivo .env e tente novamente.');
-    } else {
-      console.error('  Execute com --reset para reativar o agent.');
-    }
-    console.error('');
-    process.exit(1);
+  if (precisaAtivacao()) {
+    estado.definirFase('aguardando_ativacao', 'Informe a chave do agente no aplicativo.');
+    logger.info('Agente sem chave: aguardando a ativação pelo aplicativo.');
+    return;
   }
 
-  // Exibir fonte da configuração
-  if (config.configSource === 'encrypted') {
-    console.log(`  Config: ${getConfigPath()} (cifrada)`);
-  } else if (config.configSource === 'dotenv') {
-    console.log('  Config: .env (modo desenvolvimento)');
+  const erros = validateConfig();
+  if (erros.length > 0) {
+    estado.definirFase('erro', `Configuração incompleta: ${erros.join(', ')}. Troque a chave do agente.`);
+    logger.error(`Configuração incompleta: ${erros.join(', ')}`);
+    if (TERMINAL) return sair(1);
+    return;
   }
-  console.log('');
 
-  // Iniciar agent
-  await iniciarAgent();
+  iniciarAgente();
+  buscarImpressorasEmSegundoPlano();
 }
 
 // ============================================================
-// ATIVAÇÃO
+// 4. CICLO DO AGENTE
 // ============================================================
 
-async function executarAtivacao() {
-  let chaveApi = FLAG_KEY;
-
-  // Se não recebeu via flag, solicitar interativamente
-  if (!chaveApi) {
-    chaveApi = await solicitarChaveApi();
-  }
-
-  if (!chaveApi) {
-    console.error('');
-    console.error('  ❌ Nenhuma chave de ativação fornecida.');
-    console.error('');
-    return false;
-  }
-
-  const resultado = await ativarAgent(chaveApi);
-
-  if (resultado.success) {
-    console.log('');
-    console.log('  ╔══════════════════════════════════════════════════════╗');
-    console.log('  ║              ✅ AGENT ATIVADO COM SUCESSO            ║');
-    console.log('  ╚══════════════════════════════════════════════════════╝');
-    console.log('');
-    console.log(`  Agent: ${resultado.agent?.nome || 'N/A'}`);
-    console.log(`  ID: ${resultado.agent?.id || 'N/A'}`);
-    console.log(`  Impressoras: ${resultado.agent?.impressoras?.length || 0}`);
-    console.log(`  Config salva em: ${resultado.configPath}`);
-    console.log(`  Método: ${resultado.configMethod}`);
-    console.log('');
-
-    if (resultado.agent?.impressoras?.length > 0) {
-      console.log('  Impressoras vinculadas:');
-      for (const imp of resultado.agent.impressoras) {
-        console.log(`    📠 ${imp.nome} (${imp.codigo}) — ${imp.tipo_conexao} — ${imp.linguagem}`);
-      }
-      console.log('');
-    }
-
-    return true;
-  } else {
-    console.error('');
-    console.error('  ❌ Falha na ativação:');
-    console.error(`     ${resultado.error}`);
-    console.error('');
-
-    // Dicas por código de erro
-    const dicas = {
-      FORMATO_INVALIDO: '  Verifique se a chave está completa (formato UUID).',
-      CHAVE_INVALIDA: '  Verifique se digitou a chave corretamente.',
-      CHAVE_JA_USADA: '  Solicite uma nova chave ao administrador (Painel > Impressão > Agents > Regenerar).',
-      CHAVE_EXPIRADA: '  A chave expirou. Solicite uma nova ao administrador.',
-      AGENT_INATIVO: '  O agent foi desativado. Contate o administrador.',
-      NETWORK_ERROR: '  Verifique sua conexão com a internet (precisa acessar HTTPS porta 443).',
-    };
-
-    if (dicas[resultado.code]) {
-      console.error(dicas[resultado.code]);
-      console.error('');
-    }
-
-    return false;
-  }
+function agendarNovaTentativa(ms) {
+  clearTimeout(timerNovaTentativa);
+  timerNovaTentativa = setTimeout(() => iniciarAgente(), ms);
 }
 
-// ============================================================
-// RESET
-// ============================================================
+// Cada início recebe um número. Se outro início começar (recarregar,
+// ativação), o anterior é descartado ao terminar, para nunca existirem dois
+// agentes buscando a fila ao mesmo tempo.
+let geracao = 0;
 
-async function executarReset() {
-  console.log('');
-  console.log('  Removendo configuração do agent...');
-
-  if (existeConfig()) {
-    removerConfig();
-    console.log('  ✅ Configuração removida com sucesso.');
-    console.log('  Execute o agent novamente para reativar com uma nova chave.');
-  } else {
-    console.log('  ℹ️  Nenhuma configuração encontrada para remover.');
-  }
-  console.log('');
-}
-
-// ============================================================
-// SERVIÇO WINDOWS
-// ============================================================
-
-async function executarInstalacaoServico() {
-  try {
-    const { instalarServico } = require('./service-install');
-    await instalarServico();
-  } catch (err) {
-    console.error(`  ❌ Erro ao instalar serviço: ${err.message}`);
-    process.exit(1);
-  }
-}
-
-async function executarDesinstalacaoServico() {
-  try {
-    const { desinstalarServico } = require('./service-install');
-    await desinstalarServico();
-  } catch (err) {
-    console.error(`  ❌ Erro ao desinstalar serviço: ${err.message}`);
-    process.exit(1);
-  }
-}
-
-// ============================================================
-// INICIALIZAÇÃO DO AGENT
-// ============================================================
-
-async function iniciarAgent() {
-  try {
-    agent = new LogiTrackPrintAgent();
-    await agent.iniciar();
-    retryCount = 0;
-  } catch (err) {
-    retryCount++;
-    logger.error(`Erro ao iniciar o agent (tentativa ${retryCount}/${MAX_RETRIES}): ${err.message}`);
-
-    if (retryCount >= MAX_RETRIES) {
-      logger.error(`Máximo de tentativas (${MAX_RETRIES}) atingido. Encerrando.`);
-      logger.error('Verifique: conexão com internet, status do Supabase, config do agent.');
-      process.exit(1);
-    }
-
-    logger.info(`Tentando novamente em ${RETRY_INTERVAL_MS / 1000} segundos...`);
-    setTimeout(() => iniciarAgent(), RETRY_INTERVAL_MS);
-  }
-}
-
-// ============================================================
-// SHUTDOWN GRACIOSO
-// ============================================================
-
-async function shutdown(signal) {
-  logger.info(`Sinal ${signal} recebido — encerrando...`);
+async function iniciarAgente() {
+  clearTimeout(timerNovaTentativa);
+  const minhaGeracao = ++geracao;
 
   if (agent) {
-    try {
-      await agent.parar();
-    } catch (err) {
-      logger.error(`Erro ao parar o agent: ${err.message}`);
+    const anterior = agent;
+    agent = null;
+    await anterior.parar().catch(() => {});
+  }
+  if (minhaGeracao !== geracao) return;
+
+  const atual = new LogiTrackPrintAgent({
+    aoDesativar: () => {
+      if (minhaGeracao !== geracao) return;
+      logger.warn(`Nova verificação em ${ESPERA_DESATIVADO_MS / 60000} minutos.`);
+      agendarNovaTentativa(ESPERA_DESATIVADO_MS);
+    },
+  });
+  agent = atual;
+
+  try {
+    await atual.iniciar();
+    if (minhaGeracao !== geracao) {
+      await atual.parar().catch(() => {});
+      return;
     }
+    tentativas = 0;
+  } catch (err) {
+    await atual.parar().catch(() => {});
+    if (minhaGeracao !== geracao) return;
+
+    if (err instanceof AgenteDesativadoError) {
+      estado.definirFase('desativado', err.message);
+      logger.warn(`${err.message} Nova verificação em ${ESPERA_DESATIVADO_MS / 60000} minutos.`);
+      return agendarNovaTentativa(ESPERA_DESATIVADO_MS);
+    }
+
+    tentativas++;
+    const espera = Math.min(10000 * tentativas, 60000);
+    estado.definirFase('sem_conexao', 'Sem conexão com o WMS. Tentando de novo.');
+    logger.error(`Não foi possível iniciar (tentativa ${tentativas}): ${err.message}. Nova tentativa em ${espera / 1000} s.`);
+    agendarNovaTentativa(espera);
+  }
+}
+
+function buscarImpressorasEmSegundoPlano() {
+  procurarImpressoras({ rede: false })
+    .then((r) => {
+      liberarLeitura(ARQUIVO_DESCOBERTA);
+      const reais = r.impressoras.filter((i) => !i.virtual);
+      logger.info(`Impressoras encontradas neste computador: ${reais.length}`);
+      for (const i of reais) {
+        const onde = i.tipo_conexao === 'REDE' ? `rede ${i.endereco_ip}:${i.porta_tcp}` : `USB/spooler (${i.porta || 'porta desconhecida'})`;
+        logger.info(`  - ${i.nome_sistema} · ${onde} · linguagem sugerida: ${i.linguagem_sugerida || 'confirmar'}${i.observacao ? ` · ${i.observacao}` : ''}`);
+      }
+    })
+    .catch((err) => logger.warn(`Busca de impressoras falhou: ${err.message}`));
+}
+
+// ============================================================
+// 5. INTERFACE LOCAL (para o aplicativo)
+// ============================================================
+
+async function abrirInterfaceLocal() {
+  let token;
+  try {
+    token = obterToken();
+    liberarLeitura(ARQUIVO_TOKEN_API);
+  } catch (err) {
+    logger.error(`Não foi possível criar o token da interface local: ${err.message}`);
+    return;
   }
 
-  process.exit(0);
+  try {
+    servidorApi = await iniciarApiLocal({ porta: config.apiPorta, token, acoes: acoesApi(), log: logger });
+    logger.info(`Interface local ativa em 127.0.0.1:${config.apiPorta}`);
+  } catch (err) {
+    if (err.code === 'EADDRINUSE') {
+      const msg = `Já existe um agente rodando neste computador (porta ${config.apiPorta} ocupada). Use o aplicativo ou pare o serviço antes de abrir outro.`;
+      logger.error(msg);
+      if (TERMINAL) console.error(`\n  ${msg}\n`);
+      return sair(1);
+    }
+    logger.error(`Interface local não iniciou: ${err.message}`);
+  }
+}
+
+function acoesApi() {
+  return {
+    status() {
+      const e = estado.obter();
+      return {
+        versao: config.version,
+        computador: os.hostname(),
+        fase: e.fase,
+        mensagem: e.mensagem,
+        desde: e.desde,
+        ultimoContato: e.ultimoContato,
+        agente: precisaAtivacao() ? null : {
+          id: config.agentId,
+          nome: config.agentNome,
+          tenantId: config.tenantId,
+          armazemId: config.armazemId,
+        },
+        impressoras: e.impressoras,
+        ultimasImpressoes: e.ultimasImpressoes.slice(0, 20),
+        proxy: e.proxy,
+        migracao: e.migracao,
+      };
+    },
+
+    async ativar(chave) {
+      if (!precisaAtivacao()) {
+        return { ok: false, status: 409, codigo: 'JA_ATIVADO', mensagem: 'Este computador já tem um agente ativado. Para trocar a chave, use Trocar chave, que pede permissão de administrador.' };
+      }
+      if (ativando) {
+        return { ok: false, status: 409, codigo: 'EM_ANDAMENTO', mensagem: 'A ativação já está em andamento.' };
+      }
+      ativando = true;
+      try {
+        const r = await ativarAgent(chave);
+        if (!r.success) {
+          logger.warn(`Ativação recusada: ${r.code}`);
+          return { ok: false, status: r.code === 'NETWORK_ERROR' ? 503 : 400, codigo: r.code, mensagem: mensagemAtivacao(r.code, r.error) };
+        }
+        recarregarConfig();
+        proxy.limparCache();
+        logger.info(`Agente ativado pelo aplicativo: ${r.agent?.nome || config.agentId}`);
+        iniciarAgente();
+        return {
+          ok: true,
+          mensagem: 'Agente ativado.',
+          agente: { id: r.agent?.id, nome: r.agent?.nome, impressorasCadastradas: r.agent?.impressoras?.length || 0 },
+        };
+      } finally {
+        ativando = false;
+      }
+    },
+
+    async procurar({ rede }) {
+      try {
+        const r = await procurarImpressoras({ rede });
+        liberarLeitura(ARQUIVO_DESCOBERTA);
+        logger.info(`Busca de impressoras pelo aplicativo: ${r.impressoras.length} encontrada(s)${rede ? ', com busca na rede' : ''}`);
+        return { ok: true, ...r };
+      } catch (err) {
+        logger.error(`Busca de impressoras falhou: ${err.message}`);
+        return { ok: false, status: 500, codigo: 'FALHA_NA_BUSCA', mensagem: 'Não foi possível listar as impressoras deste computador.' };
+      }
+    },
+
+    descobertas() {
+      return ultimaBusca() || { quando: null, impressoras: [], rede: { pesquisada: false, encontrados: 0 } };
+    },
+
+    async teste(impressoraId) {
+      if (!agent || !agent.isRunning) {
+        return { ok: false, status: 409, codigo: 'AGENTE_PARADO', mensagem: 'O agente não está conectado ao WMS.' };
+      }
+      return agent.imprimirTeste(impressoraId);
+    },
+
+    async recarregar() {
+      if (reiniciando) {
+        return { ok: false, status: 409, codigo: 'EM_ANDAMENTO', mensagem: 'O agente já está reiniciando.' };
+      }
+      reiniciando = true;
+      try {
+        if (!recarregarConfig()) {
+          return { ok: false, status: 409, codigo: 'SEM_CONFIGURACAO', mensagem: 'Nenhuma chave ativada neste computador.' };
+        }
+        proxy.limparCache();
+        estado.definir('proxy', proxy.descrever(proxy.obterProxy(config.proxyUrl)));
+        logger.info('Configuração recarregada a pedido do aplicativo.');
+        iniciarAgente();
+        return { ok: true, mensagem: 'Configuração recarregada.' };
+      } finally {
+        reiniciando = false;
+      }
+    },
+  };
+}
+
+// ============================================================
+// 6. COMANDOS
+// ============================================================
+
+async function ativarPeloTerminal() {
+  let chave = FLAG_KEY;
+  if (!chave && TERMINAL) chave = await solicitarChaveApi();
+  if (!chave) {
+    console.error('\n  Nenhuma chave de ativação informada.\n');
+    return false;
+  }
+
+  console.log('\n  Conectando ao WMS...');
+  const r = await ativarAgent(chave);
+  if (!r.success) {
+    console.error(`\n  Falha na ativação: ${mensagemAtivacao(r.code, r.error)}\n`);
+    return false;
+  }
+
+  console.log('');
+  console.log('  Agente ativado.');
+  console.log(`  Agente: ${r.agent?.nome || 'N/A'}`);
+  console.log(`  Impressoras cadastradas: ${r.agent?.impressoras?.length || 0}`);
+  console.log(`  Configuração: ${r.configPath} (${r.configMethod})`);
+  console.log('');
+  return true;
+}
+
+/**
+ * Troca de chave a partir do aplicativo (executado com permissão de
+ * administrador). Grava a configuração nova e pede ao serviço em execução
+ * que a recarregue.
+ */
+async function executarTrocaDeChave() {
+  if (!FLAG_KEY) {
+    const saida = { ok: false, codigo: 'FORMATO_INVALIDO', mensagem: mensagemAtivacao('FORMATO_INVALIDO') };
+    FLAG_JSON ? imprimirJson(saida) : console.error(`\n  ${saida.mensagem}\n`);
+    return 1;
+  }
+
+  const r = await ativarAgent(FLAG_KEY);
+  if (!r.success) {
+    const saida = { ok: false, codigo: r.code, mensagem: mensagemAtivacao(r.code, r.error) };
+    FLAG_JSON ? imprimirJson(saida) : console.error(`\n  ${saida.mensagem}\n`);
+    return 1;
+  }
+
+  const servicoAvisado = await avisarServico('/v1/recarregar');
+  const saida = {
+    ok: true,
+    mensagem: 'Chave trocada.',
+    agente: { id: r.agent?.id, nome: r.agent?.nome, impressorasCadastradas: r.agent?.impressoras?.length || 0 },
+    servicoRecarregado: servicoAvisado,
+  };
+  FLAG_JSON ? imprimirJson(saida) : console.log(`\n  Chave trocada. Agente: ${saida.agente.nome || saida.agente.id}.${servicoAvisado ? ' O serviço já está usando a nova chave.' : ' Reinicie o serviço para usar a nova chave.'}\n`);
+  return 0;
+}
+
+function avisarServico(rota) {
+  return new Promise((resolve) => {
+    let token;
+    try {
+      token = fs.readFileSync(ARQUIVO_TOKEN_API, 'utf8').trim();
+    } catch (_) {
+      return resolve(false);
+    }
+    const req = http.request({
+      host: '127.0.0.1',
+      port: config.apiPorta,
+      path: rota,
+      method: 'POST',
+      headers: { 'X-LT-Token': token, 'Content-Type': 'application/json', 'Content-Length': 2 },
+      timeout: 5000,
+    }, (res) => {
+      res.resume();
+      resolve(res.statusCode === 200);
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.end('{}');
+  });
+}
+
+async function executarDescoberta() {
+  try {
+    const r = await procurarImpressoras({ rede: FLAG_REDE });
+    if (FLAG_JSON) {
+      imprimirJson({ ok: true, ...r });
+      return 0;
+    }
+    console.log('');
+    console.log(`  Impressoras encontradas em ${r.computador}:`);
+    for (const i of r.impressoras) {
+      const onde = i.tipo_conexao === 'REDE' ? `${i.endereco_ip}:${i.porta_tcp}` : (i.porta || '');
+      console.log(`  - ${i.nome_sistema || '(sem nome)'} | ${i.tipo_conexao} ${onde} | linguagem: ${i.linguagem_sugerida || 'confirmar'}${i.observacao ? ` | ${i.observacao}` : ''}`);
+    }
+    if (r.rede.pesquisada) console.log(`\n  Busca na rede: ${r.rede.encontrados} equipamento(s) com a porta 9100 aberta.`);
+    console.log('');
+    return 0;
+  } catch (err) {
+    FLAG_JSON ? imprimirJson({ ok: false, mensagem: err.message }) : console.error(`\n  Busca falhou: ${err.message}\n`);
+    return 1;
+  }
+}
+
+function executarReset() {
+  if (existeConfig()) {
+    removerConfig();
+    console.log('\n  Configuração removida. Abra o agente de novo para ativar com uma nova chave.\n');
+  } else {
+    console.log('\n  Nenhuma configuração encontrada para remover.\n');
+  }
+}
+
+// ============================================================
+// 7. ENCERRAMENTO
+// ============================================================
+
+function sair(codigo) {
+  // Dá tempo para o logger gravar em disco
+  setTimeout(() => process.exit(codigo), 300);
+}
+
+async function shutdown(sinal) {
+  logger.info(`Sinal ${sinal} recebido — encerrando...`);
+  clearTimeout(timerNovaTentativa);
+  if (servidorApi) servidorApi.close();
+  if (agent) await agent.parar().catch((err) => logger.error(`Erro ao parar o agente: ${err.message}`));
+  sair(0);
 }
 
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 process.on('uncaughtException', (err) => {
+  // Estado desconhecido: encerra e deixa o serviço (NSSM) reiniciar em 10 s.
   logger.error(`Erro não capturado: ${err.message}`);
   logger.error(err.stack);
-
-  if (agent) {
-    agent.parar().catch(() => {});
-  }
-
-  retryCount++;
-  if (retryCount < MAX_RETRIES) {
-    logger.info(`Reiniciando em ${RETRY_INTERVAL_MS / 1000} segundos...`);
-    setTimeout(() => iniciarAgent(), RETRY_INTERVAL_MS);
-  } else {
-    logger.error('Máximo de retries atingido após erro fatal. Encerrando.');
-    process.exit(1);
-  }
+  sair(1);
 });
 
-process.on('unhandledRejection', (reason) => {
-  logger.error(`Promise rejeitada não tratada: ${reason}`);
+process.on('unhandledRejection', (motivo) => {
+  logger.error(`Promise rejeitada não tratada: ${motivo && motivo.message ? motivo.message : motivo}`);
 });
 
 // ============================================================
-// EXIBIÇÃO
+// 8. TEXTOS
 // ============================================================
+
+function descreverMigracao(r) {
+  if (!r) return 'Migração: não executada.';
+  if (r.migrado) {
+    const extras = [
+      r.envApagado ? 'arquivo .env com a senha em texto puro apagado' : null,
+      r.antigoRenomeado ? 'configuração antiga renomeada' : null,
+    ].filter(Boolean).join('; ');
+    return `Migração: configuração da versão anterior importada de ${r.pasta} (${r.origem})${extras ? ` — ${extras}` : ''}.`;
+  }
+  const motivos = {
+    ja_configurado: 'Migração: não necessária (configuração já está na pasta de dados).',
+    nada_encontrado: 'Migração: nenhuma configuração antiga encontrada.',
+  };
+  return motivos[r.motivo] || `Migração falhou (${r.motivo}${r.erro ? `: ${r.erro}` : ''}). A instalação antiga continua como estava.`;
+}
 
 function exibirBanner() {
   console.log('');
-  console.log('  ╔══════════════════════════════════════════════════════╗');
-  console.log(`  ║       LOGITRACK PRINT AGENT v${config.version}               ║`);
-  console.log('  ║         Sistema de Impressão Automatizada            ║');
-  console.log('  ╚══════════════════════════════════════════════════════╝');
+  console.log(`  CORE LogiTrack - Agente de impressão ${config.version}`);
+  console.log('  ─────────────────────────────────────────────');
   console.log('');
 }
 
 function exibirStatus() {
-  console.log('');
-  console.log('  LOGITRACK PRINT AGENT — Status');
-  console.log('  ─────────────────────────────────');
+  const base = { versao: config.version, pastaDados: PASTA_DADOS, configuracao: getConfigPath() };
+  if (!existeConfig()) {
+    const saida = { ...base, ativado: false };
+    if (FLAG_JSON) return imprimirJson(saida);
+    console.log(`\n  Versão ${config.version}\n  Estado: não ativado\n  Pasta de dados: ${PASTA_DADOS}\n`);
+    return;
+  }
 
-  if (existeConfig()) {
-    const { carregarConfig } = require('./config-store');
-    const result = carregarConfig();
-    if (result.success) {
-      console.log(`  Estado: ✅ Ativado`);
-      console.log(`  Agent: ${result.config.AGENT_NOME || result.config.AGENT_ID}`);
-      console.log(`  Ativado em: ${result.config.ATIVADO_EM || 'N/A'}`);
-      console.log(`  Hostname: ${result.config.ATIVADO_HOSTNAME || 'N/A'}`);
-      console.log(`  Config: ${getConfigPath()}`);
-      console.log(`  Método: ${result.method}`);
-    } else {
-      console.log(`  Estado: ⚠️  Config existe mas não pode ser lida`);
-      console.log(`  Erro: ${result.error}`);
-    }
+  const r = carregarConfig();
+  const saida = r.success
+    ? { ...base, ativado: true, agente: r.config.AGENT_NOME || r.config.AGENT_ID, ativadoEm: r.config.ATIVADO_EM || null, metodo: r.method, migradoDe: r.config.MIGRADO_DE || null }
+    : { ...base, ativado: false, erro: r.error };
+  if (FLAG_JSON) return imprimirJson(saida);
+
+  console.log('');
+  console.log(`  Versão ${config.version}`);
+  if (r.success) {
+    console.log(`  Estado: ativado`);
+    console.log(`  Agente: ${saida.agente}`);
+    console.log(`  Ativado em: ${saida.ativadoEm || 'N/A'}`);
+    if (saida.migradoDe) console.log(`  Migrado de: ${saida.migradoDe}`);
+    console.log(`  Configuração: ${getConfigPath()} (${r.method})`);
   } else {
-    console.log('  Estado: ❌ Não ativado');
-    console.log('  Execute o agent para iniciar a ativação.');
+    console.log(`  Estado: configuração existe mas não pode ser lida (${r.error})`);
   }
   console.log('');
 }
 
 function exibirAjuda() {
-  console.log('');
-  console.log('  LOGITRACK PRINT AGENT');
-  console.log('  ─────────────────────');
-  console.log('');
-  console.log('  Uso: LogiTrackPrintAgent.exe [opções]');
-  console.log('');
-  console.log('  Opções:');
-  console.log('    --activate, -a          Forçar ativação (mesmo se já ativado)');
-  console.log('    --key=UUID              Ativar com chave específica (sem prompt)');
-  console.log('    --reset                 Remover configuração (para reativar)');
-  console.log('    --status, -s            Exibir status da configuração');
-  console.log('    --install-service       Instalar como serviço Windows');
-  console.log('    --uninstall-service     Remover serviço Windows');
-  console.log('    --help, -h              Exibir esta ajuda');
-  console.log('');
-  console.log('  Primeiro uso:');
-  console.log('    1. Execute o .exe sem argumentos');
-  console.log('    2. Cole a chave de ativação fornecida pelo administrador');
-  console.log('    3. O agent será configurado automaticamente');
-  console.log('');
-  console.log('  Ou ativação silenciosa (para scripts):');
-  console.log('    LogiTrackPrintAgent.exe --key=a1b2c3d4-e5f6-7890-abcd-ef1234567890');
-  console.log('');
+  console.log(`
+  CORE LogiTrack - Agente de impressão
+
+  Uso: LogiTrackPrintAgent.exe [opções]
+
+  Sem opções: inicia o agente (no terminal, pede a chave se ainda não houver).
+
+  Opções:
+    --key=UUID                Ativa com a chave informada e inicia
+    --activate, -a            Força nova ativação no terminal
+    --trocar-chave --key=UUID Troca a chave e avisa o serviço (administrador)
+    --descobrir [--rede]      Lista as impressoras deste computador
+    --migrar [--de=PASTA]     Importa a configuração da versão 1.0.0/1.1.0
+    --status, -s              Mostra a situação da configuração
+    --reset                   Remove a configuração
+    --install-service         Instala o serviço do Windows (administrador)
+    --uninstall-service       Remove o serviço do Windows (administrador)
+    --json                    Saída em JSON (status, descobrir, migrar, trocar-chave)
+    --help, -h                Mostra esta ajuda
+`);
 }
 
-// Iniciar
 main().catch((err) => {
   console.error(`Erro fatal: ${err.message}`);
-  process.exit(1);
+  try { logger.error(`Erro fatal: ${err.stack || err.message}`); } catch (_) { /* logger indisponível */ }
+  sair(1);
 });

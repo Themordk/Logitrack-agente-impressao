@@ -8,18 +8,33 @@
  */
 
 const { createClient } = require('@supabase/supabase-js');
-const WebSocket = require('ws');
 const { config } = require('./config');
 const logger = require('./logger');
+const proxy = require('./proxy');
 
 let supabase = null;
 let isAuthenticated = false;
 
 /**
  * Inicializa o cliente Supabase e autentica o agent.
+ * Se houver proxy (configuração, variável de ambiente ou WinHTTP), as
+ * chamadas HTTPS e o WebSocket do tempo real passam por ele.
  */
 async function initSupabase() {
-  supabase = createClient(config.supabaseUrl, config.supabaseAnonKey, {
+  const proxyAtual = proxy.obterProxy(config.proxyUrl);
+  let host = '';
+  try { host = new URL(config.supabaseUrl).hostname; } catch (_) { /* validado antes */ }
+
+  if (proxyAtual) {
+    const d = proxy.descrever(proxyAtual);
+    logger.info(`Usando proxy ${d.endereco} (origem: ${d.origem})`);
+  }
+
+  const global = { headers: {} };
+  const fetchComProxy = proxy.criarFetch(proxyAtual);
+  if (fetchComProxy) global.fetch = fetchComProxy;
+
+  const cliente = createClient(config.supabaseUrl, config.supabaseAnonKey, {
     auth: {
       autoRefreshToken: true,
       persistSession: false,
@@ -28,15 +43,14 @@ async function initSupabase() {
       params: {
         eventsPerSecond: 10,
       },
-      transport: WebSocket,
+      transport: proxy.criarWebSocket(proxyAtual, host),
     },
-    global: {
-      headers: {},
-    },
+    global,
   });
+  supabase = cliente;
 
   await authenticate();
-  return supabase;
+  return cliente;
 }
 
 /**
@@ -58,16 +72,23 @@ async function authenticate() {
     isAuthenticated = true;
     logger.info('Autenticado com sucesso no Supabase');
 
-    // Listener para renovação de token
-    supabase.auth.onAuthStateChange((event, session) => {
-      if (event === 'TOKEN_REFRESHED') {
-        logger.debug('Token de autenticação renovado');
-      } else if (event === 'SIGNED_OUT') {
-        logger.warn('Sessão expirada — tentando reconectar...');
-        isAuthenticated = false;
-        setTimeout(() => authenticate(), 5000);
-      }
-    });
+    // Listener para renovação de token (um por cliente)
+    if (!supabase.__ltListener) {
+      const cliente = supabase;
+      cliente.__ltListener = true;
+      cliente.auth.onAuthStateChange((event) => {
+        if (cliente !== supabase) return; // cliente antigo, já encerrado
+        if (event === 'TOKEN_REFRESHED') {
+          logger.debug('Token de autenticação renovado');
+        } else if (event === 'SIGNED_OUT') {
+          logger.warn('Sessão expirada — tentando reconectar...');
+          isAuthenticated = false;
+          setTimeout(() => {
+            if (cliente === supabase) authenticate().catch(() => {});
+          }, 5000);
+        }
+      });
+    }
 
     return data;
   } catch (err) {
@@ -108,6 +129,19 @@ async function callRpc(functionName, params = {}) {
 }
 
 /**
+ * Encerra o cliente atual (antes de trocar de chave ou recarregar a configuração).
+ */
+async function encerrarSupabase(cliente = supabase) {
+  if (!cliente) return;
+  if (cliente === supabase) {
+    supabase = null; // o listener deixa de reagir a partir daqui
+    isAuthenticated = false;
+  }
+  try { await cliente.removeAllChannels(); } catch (_) { /* ignora */ }
+  try { await cliente.auth.signOut(); } catch (_) { /* ignora */ }
+}
+
+/**
  * Retorna o cliente Supabase para uso direto (ex: Realtime).
  */
 function getClient() {
@@ -123,6 +157,7 @@ function getIsAuthenticated() {
 
 module.exports = {
   initSupabase,
+  encerrarSupabase,
   authenticate,
   callRpc,
   getClient,

@@ -1,0 +1,99 @@
+/**
+ * Ciclo do agente com o Supabase e as impressoras simulados.
+ */
+const test = require('node:test');
+const assert = require('node:assert');
+const os = require('os');
+const path = require('path');
+const fs = require('fs');
+
+process.env.LT_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'lt-agente-'));
+process.env.LOG_LEVEL = 'error';
+
+// ---- simulações (antes de carregar o agente) ----
+const respostas = {
+  obter_config_impressao: { success: true, tenant_id: 't', armazem_id: 'a', impressoras: [{ id: 'imp1', nome: 'Zebra Teste', tipo_conexao: 'USB', nome_sistema: 'Zebra', linguagem: 'EPL' }], templates: [] },
+  registrar_heartbeat_agent: { success: true },
+  buscar_jobs_pendentes: { success: true, jobs: [] },
+};
+let atrasoInit = 0;
+const clientesFechados = [];
+const enviados = [];
+
+function simular(caminho, exportacoes) {
+  const resolvido = require.resolve(caminho);
+  require.cache[resolvido] = { id: resolvido, filename: resolvido, loaded: true, exports: exportacoes };
+}
+
+const canal = () => ({ on() { return this; }, subscribe() { return this; } });
+simular('../src/supabase', {
+  initSupabase: async () => {
+    await new Promise((r) => setTimeout(r, atrasoInit));
+    return { nome: `cliente-${Date.now()}`, channel: canal, removeChannel() {} };
+  },
+  encerrarSupabase: async (cliente) => { clientesFechados.push(cliente); },
+  callRpc: async (nome) => respostas[nome] || { success: true },
+  getClient: () => null,
+});
+simular('../src/printer', {
+  verificarTodasImpressoras: async (lista) => lista.map((i) => ({ impressora_id: i.id, status: 'ONLINE' })),
+  enviarParaImpressora: async (imp, comando) => { enviados.push({ imp: imp.nome, comando }); return { success: true, message: 'ok' }; },
+  nomeSeguro: () => true,
+});
+
+const Agente = require('../src/agent');
+const estado = require('../src/estado');
+
+test('inicia, publica as impressoras e fica conectado', async () => {
+  const a = new Agente();
+  await a.iniciar();
+  assert.strictEqual(a.isRunning, true);
+  assert.strictEqual(estado.obter().fase, 'conectado');
+  assert.deepStrictEqual(estado.obter().impressoras.map((i) => [i.nome, i.status]), [['Zebra Teste', 'ONLINE']]);
+  await a.parar();
+  assert.strictEqual(a.isRunning, false);
+  assert.strictEqual(a.pollingTimer, null);
+});
+
+test('parar durante o início cancela e fecha só o próprio cliente', async () => {
+  atrasoInit = 50;
+  const a = new Agente();
+  const inicio = a.iniciar();
+  await a.parar(); // antes de o cliente existir
+  await assert.rejects(inicio, /Início cancelado/);
+  assert.strictEqual(a.isRunning, false);
+  assert.strictEqual(a.pollingTimer, null);
+  atrasoInit = 0;
+});
+
+test('WMS desativou o agente: para e avisa', async () => {
+  let avisado = 0;
+  const a = new Agente({ aoDesativar: () => { avisado++; } });
+  await a.iniciar();
+  respostas.buscar_jobs_pendentes = { success: false, error: 'x', codigo: 'AGENT_NAO_AUTORIZADO' };
+  await a.processarJobsPendentes();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(a.isRunning, false);
+  assert.strictEqual(avisado, 1);
+  assert.strictEqual(estado.obter().fase, 'desativado');
+  respostas.buscar_jobs_pendentes = { success: true, jobs: [] };
+});
+
+test('desativado já no início: erro próprio', async () => {
+  respostas.obter_config_impressao = { success: false, codigo: 'AGENT_NAO_AUTORIZADO' };
+  const a = new Agente();
+  await assert.rejects(a.iniciar(), (e) => e instanceof Agente.AgenteDesativadoError);
+  respostas.obter_config_impressao = { success: true, tenant_id: 't', armazem_id: 'a', impressoras: [{ id: 'imp1', nome: 'Zebra Teste', tipo_conexao: 'USB', nome_sistema: 'Zebra', linguagem: 'EPL' }], templates: [] };
+});
+
+test('etiqueta de teste usa a linguagem da impressora e entra no histórico', async () => {
+  const a = new Agente();
+  await a.iniciar();
+  const r = await a.imprimirTeste('imp1');
+  assert.strictEqual(r.ok, true);
+  assert.match(enviados.at(-1).comando, /\r\nP1\r\n$/); // EPL
+  assert.strictEqual(estado.obter().ultimasImpressoes[0].teste, true);
+  const inexistente = await a.imprimirTeste('nao-existe');
+  assert.strictEqual(inexistente.codigo, 'IMPRESSORA_NAO_ENCONTRADA');
+  await a.parar();
+});

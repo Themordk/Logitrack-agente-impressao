@@ -13,7 +13,8 @@
 
 const https = require('https');
 const os = require('os');
-const { salvarConfig } = require('./config-store');
+const { salvarConfig, carregarConfig } = require('./config-store');
+const proxy = require('./proxy');
 
 // URL da Edge Function de ativação
 // Em produção, esta URL é fixa e embarcada no executável
@@ -32,7 +33,7 @@ const ACTIVATION_URL = 'https://dcpmykhxysvxnpgmlyli.supabase.co/functions/v1/at
 async function ativarAgent(chaveApi) {
   // 1. Validar formato
   const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-  if (!uuidRegex.test(chaveApi.trim())) {
+  if (typeof chaveApi !== 'string' || !uuidRegex.test(chaveApi.trim())) {
     return {
       success: false,
       error: 'Formato de chave inválido. A chave deve ser um UUID (ex: a1b2c3d4-e5f6-7890-abcd-ef1234567890).',
@@ -44,13 +45,14 @@ async function ativarAgent(chaveApi) {
   const hostname = os.hostname();
   const ip = getIpLocal();
 
-  // 3. Chamar Edge Function
-  console.log('');
-  console.log('  Conectando ao servidor LogiTrack...');
+  // A troca de chave mantém o proxy definido manualmente, se houver
+  const anterior = carregarConfig();
+  const proxyAnterior = anterior.success && anterior.config ? anterior.config.PROXY_URL : undefined;
 
+  // 3. Chamar Edge Function
   let response;
   try {
-    response = await chamarEdgeFunction(chaveApi.trim(), hostname, ip);
+    response = await chamarEdgeFunction(chaveApi.trim(), hostname, ip, proxyAnterior);
   } catch (err) {
     return {
       success: false,
@@ -83,6 +85,7 @@ async function ativarAgent(chaveApi) {
     ATIVADO_HOSTNAME: hostname,
     ATIVADO_IP: ip,
   };
+  if (proxyAnterior) configData.PROXY_URL = proxyAnterior;
 
   const saveResult = salvarConfig(configData);
 
@@ -110,9 +113,10 @@ async function ativarAgent(chaveApi) {
  * Chama a Edge Function ativar-agent via HTTPS POST.
  * Não depende do Supabase client — usa https nativo para mínimas dependências.
  */
-function chamarEdgeFunction(chaveApi, hostname, ip) {
+function chamarEdgeFunction(chaveApi, hostname, ip, proxyConfig) {
   return new Promise((resolve, reject) => {
     const url = new URL(ACTIVATION_URL);
+    const agent = proxy.agenteHttps(proxy.resolverProxy({ proxyConfig }), url.hostname);
     const body = JSON.stringify({
       chave_api: chaveApi,
       hostname: hostname,
@@ -130,6 +134,7 @@ function chamarEdgeFunction(chaveApi, hostname, ip) {
       },
       timeout: 30000,
     };
+    if (agent) options.agent = agent;
 
     const req = https.request(options, (res) => {
       let data = '';
@@ -214,7 +219,26 @@ function getIpLocal() {
   return '127.0.0.1';
 }
 
+// ============================================================
+// MENSAGENS PARA O USUÁRIO (as mesmas do plano do instalador)
+// ============================================================
+
+const MENSAGENS = {
+  FORMATO_INVALIDO: 'A chave tem 36 caracteres, com hífens. Copie de novo no WMS.',
+  CHAVE_INVALIDA: 'Chave não encontrada. Confira se copiou a chave do agente certo.',
+  CHAVE_JA_USADA: 'Esta chave já ativou outro computador. Gere uma nova chave no WMS.',
+  CHAVE_EXPIRADA: 'Esta chave venceu. Gere uma nova chave no WMS.',
+  AGENT_INATIVO: 'Este agente está desativado no WMS. Peça ao administrador para reativar.',
+  NETWORK_ERROR: 'Sem conexão com o WMS. Verifique a internet deste computador.',
+  SAVE_ERROR: 'A chave foi aceita, mas a configuração não pôde ser gravada neste computador. Tente de novo como administrador.',
+};
+
+function mensagemAtivacao(codigo, padrao) {
+  return MENSAGENS[codigo] || padrao || 'Não foi possível ativar o agente. Tente de novo em instantes.';
+}
+
 module.exports = {
   ativarAgent,
   solicitarChaveApi,
+  mensagemAtivacao,
 };

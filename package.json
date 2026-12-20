@@ -1,7 +1,7 @@
 {
   "name": "logitrack-print-agent",
-  "version": "1.1.0",
-  "description": "Agent de impressão automatizada para CORE LogiTrack WMS",
+  "version": "1.2.0",
+  "description": "CORE LogiTrack - Agente de impressão: serviço que recebe as etiquetas do WMS e envia para as impressoras térmicas",
   "main": "src/index.js",
   "bin": {
     "logitrack-print-agent": "src/index.js"
@@ -9,9 +9,9 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "build:win": "pkg . --targets node18-win-x64 --output dist/LogiTrackPrintAgent.exe --compress GZip",
-    "build:linux": "pkg . --targets node18-linux-x64 --output dist/logitrack-print-agent --compress GZip",
-    "build:all": "pkg . --targets node18-win-x64,node18-linux-x64 --out-path dist/ --compress GZip",
+    "test": "node --test \"test/**/*.test.js\"",
+    "build:win": "pkg . --targets node22-win-x64 --output dist/LogiTrackPrintAgent.exe --compress GZip",
+    "build:linux": "pkg . --targets node22-linux-x64 --output dist/logitrack-print-agent --compress GZip",
     "activate": "node src/index.js --activate",
     "status": "node src/index.js --status",
     "reset": "node src/index.js --reset"
@@ -20,11 +20,15 @@
     "assets": [
       "src/**/*.js",
       "src/**/*.ps1",
+      "package.json",
       "node_modules/@supabase/**/*",
       "node_modules/dotenv/**/*",
       "node_modules/winston/**/*",
       "node_modules/winston-daily-rotate-file/**/*",
-      "node_modules/ws/**/*"
+      "node_modules/ws/**/*",
+      "node_modules/undici/**/*",
+      "node_modules/https-proxy-agent/**/*",
+      "node_modules/agent-base/**/*"
     ],
     "scripts": [
       "src/**/*.js"
@@ -37,14 +41,16 @@
   "dependencies": {
     "@supabase/supabase-js": "^2.49.0",
     "dotenv": "^16.4.0",
-    "ws": "^8.18.0",
+    "https-proxy-agent": "^7.0.6",
+    "undici": "^6.21.0",
     "winston": "^3.14.0",
-    "winston-daily-rotate-file": "^5.0.0"
+    "winston-daily-rotate-file": "^5.0.0",
+    "ws": "^8.18.0"
   },
   "devDependencies": {
-    "pkg": "^5.8.1"
+    "@yao-pkg/pkg": "^6.26.3"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   }
 }

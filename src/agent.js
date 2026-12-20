@@ -13,17 +13,42 @@
  */
 
 const { config } = require('./config');
-const { initSupabase, callRpc, getClient } = require('./supabase');
+const { initSupabase, encerrarSupabase, callRpc, getClient } = require('./supabase');
 const { enviarParaImpressora, verificarTodasImpressoras } = require('./printer');
 const { renderizarTemplate, atualizarCacheTemplates } = require('./renderer');
+const { gerarEtiquetaTeste } = require('./etiqueta-teste');
+const estado = require('./estado');
 const logger = require('./logger');
 const os = require('os');
 
 // Intervalo de recarga periódica de templates (safety net caso o Realtime caia)
 const TEMPLATES_RELOAD_INTERVAL_MS = 5 * 60 * 1000; // 5 minutos
 
-class LogiTrackPrintAgent {
+// Código devolvido pelas RPCs quando o agente foi desativado no WMS
+// (ou quando a sessão não pertence a ele): ver _fn_agent_autorizado.
+const CODIGO_NAO_AUTORIZADO = 'AGENT_NAO_AUTORIZADO';
+
+class AgenteDesativadoError extends Error {
   constructor() {
+    super('Este agente está desativado no WMS. Peça ao administrador para reativar.');
+    this.name = 'AgenteDesativadoError';
+  }
+}
+
+function naoAutorizado(resultado) {
+  return Boolean(resultado && resultado.success === false &&
+    (resultado.codigo === CODIGO_NAO_AUTORIZADO || resultado.code === CODIGO_NAO_AUTORIZADO));
+}
+
+class LogiTrackPrintAgent {
+  /**
+   * @param {{ aoDesativar?: () => void }} opcoes
+   *   aoDesativar: chamado quando o WMS informa que o agente foi desativado
+   */
+  constructor({ aoDesativar } = {}) {
+    this.aoDesativar = aoDesativar || (() => {});
+    this.cliente = null;          // cliente Supabase deste agente
+    this.cancelado = false;       // parar() chamado durante o início
     this.impressoras = [];        // Config das impressoras (do banco)
     this.impressorasMap = {};     // Mapa por ID para acesso rápido
     this.templates = [];          // Templates de etiquetas
@@ -56,21 +81,28 @@ class LogiTrackPrintAgent {
       logger.info(`  SO: ${os.platform()} ${os.release()}`);
       logger.info('═══════════════════════════════════════════════════');
 
+      estado.definirFase('iniciando', 'Conectando ao WMS');
+
       // 1. Conectar ao Supabase
       logger.info('Conectando ao Supabase...');
-      await initSupabase();
+      this.cliente = await initSupabase();
+      this.conferirCancelamento();
       logger.info('Conexão estabelecida');
+      estado.registrarContato();
 
       // 2. Carregar configuração do banco
       logger.info('Carregando configuração...');
       await this.carregarConfiguracao();
+      this.conferirCancelamento();
 
       // 3. Verificar impressoras
       logger.info('Verificando impressoras...');
       await this.verificarImpressoras();
+      this.conferirCancelamento();
 
       // 4. Enviar heartbeat inicial
       await this.enviarHeartbeat();
+      this.conferirCancelamento();
 
       // 5. Iniciar loops
       this.isRunning = true;
@@ -82,6 +114,8 @@ class LogiTrackPrintAgent {
       this.iniciarRealtime();
       this.iniciarRealtimeTemplates();
       this.iniciarReloadPeriodicoTemplates();
+
+      estado.definirFase('conectado');
 
       logger.info('═══════════════════════════════════════════════════');
       logger.info('  Agent iniciado e aguardando jobs de impressão');
@@ -98,26 +132,33 @@ class LogiTrackPrintAgent {
   }
 
   /**
+   * Interrompe um início que foi cancelado por parar() (troca de chave,
+   * recarga ou novo início).
+   */
+  conferirCancelamento() {
+    if (this.cancelado) {
+      throw new Error('Início cancelado');
+    }
+  }
+
+  /**
    * Para o agent graciosamente.
    */
   async parar() {
     logger.info('Parando o agent...');
     this.isRunning = false;
+    this.cancelado = true;
 
     if (this.pollingTimer) clearInterval(this.pollingTimer);
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     if (this.printerCheckTimer) clearInterval(this.printerCheckTimer);
     if (this.templatesReloadTimer) clearInterval(this.templatesReloadTimer);
+    this.pollingTimer = this.heartbeatTimer = this.printerCheckTimer = this.templatesReloadTimer = null;
 
-    const supabase = getClient();
-
-    if (this.realtimeChannel && supabase) {
-      supabase.removeChannel(this.realtimeChannel);
-    }
-
-    if (this.templatesChannel && supabase) {
-      supabase.removeChannel(this.templatesChannel);
-    }
+    await encerrarSupabase(this.cliente);
+    this.cliente = null;
+    this.realtimeChannel = null;
+    this.templatesChannel = null;
 
     logger.info(`Agent parado. Estatísticas da sessão:`);
     logger.info(`  Jobs processados: ${this.stats.jobsProcessados}`);
@@ -142,6 +183,9 @@ class LogiTrackPrintAgent {
       p_agent_id: config.agentId,
     });
 
+    if (naoAutorizado(resultado)) {
+      throw new AgenteDesativadoError();
+    }
     if (!resultado?.success) {
       throw new Error(`Falha ao carregar configuração: ${resultado?.error || 'Resposta inválida'}`);
     }
@@ -196,10 +240,15 @@ class LogiTrackPrintAgent {
         p_limite: config.jobsPerCycle,
       });
 
+      if (naoAutorizado(resultado)) {
+        this.marcarDesativado();
+        return;
+      }
       if (!resultado?.success) {
         logger.warn(`Falha ao buscar jobs: ${resultado?.error}`);
         return;
       }
+      estado.registrarContato();
 
       const jobs = resultado.jobs || [];
       if (jobs.length === 0) return;
@@ -211,6 +260,13 @@ class LogiTrackPrintAgent {
       for (const job of jobs) {
         const res = await this.processarJob(job);
         resultados.push(res);
+        estado.registrarImpressao({
+          jobId: job.id,
+          impressora: this.impressorasMap[job.impressora_id]?.nome || 'Impressora desconhecida',
+          tipo: job.tipo_documento_origem || 'Etiqueta',
+          status: res.status === 'IMPRESSO' ? 'impressa' : 'falhou',
+          mensagem: res.status === 'IMPRESSO' ? null : res.erro_mensagem,
+        });
       }
 
       // Reportar resultados em batch
@@ -238,7 +294,50 @@ class LogiTrackPrintAgent {
       }
     } catch (err) {
       logger.error(`Erro ao processar jobs pendentes: ${err.message}`);
+      estado.definirFase('sem_conexao', 'Sem conexão com o WMS. Tentando de novo.');
     }
+  }
+
+  /**
+   * Chamado quando o WMS responde que este agente não está autorizado
+   * (desativado). Para os ciclos e avisa quem iniciou o agente.
+   */
+  marcarDesativado() {
+    if (!this.isRunning) return;
+    logger.warn('⛔ O WMS informou que este agente está desativado. Parando de buscar a fila.');
+    estado.definirFase('desativado', new AgenteDesativadoError().message);
+    this.parar()
+      .catch(() => {})
+      .finally(() => this.aoDesativar());
+  }
+
+  /**
+   * Imprime a etiqueta de teste em uma impressora cadastrada para este agente.
+   * @returns {Promise<{ ok: boolean, codigo?: string, mensagem: string }>}
+   */
+  async imprimirTeste(impressoraId) {
+    const impressora = this.impressorasMap[impressoraId];
+    if (!impressora) {
+      return { ok: false, status: 404, codigo: 'IMPRESSORA_NAO_ENCONTRADA', mensagem: 'Impressora não encontrada neste agente.' };
+    }
+    const comando = gerarEtiquetaTeste(impressora.linguagem, {
+      impressora: impressora.nome,
+      agente: config.agentNome,
+      quando: new Date(),
+      larguraMm: impressora.largura_mm,
+      alturaMm: impressora.altura_mm,
+    });
+    const r = await enviarParaImpressora(impressora, comando, 1);
+    estado.registrarImpressao({
+      impressora: impressora.nome,
+      tipo: 'Etiqueta de teste',
+      status: r.success ? 'impressa' : 'falhou',
+      mensagem: r.success ? null : r.message,
+      teste: true,
+    });
+    return r.success
+      ? { ok: true, mensagem: `Etiqueta de teste enviada para ${impressora.nome}.` }
+      : { ok: false, status: 502, codigo: 'FALHA_NA_IMPRESSAO', mensagem: r.message };
   }
 
   /**
@@ -317,7 +416,7 @@ class LogiTrackPrintAgent {
 
   iniciarRealtime() {
     try {
-      const supabase = getClient();
+      const supabase = this.cliente || getClient();
       if (!supabase) {
         logger.warn('Supabase client não disponível para Realtime');
         return;
@@ -335,6 +434,7 @@ class LogiTrackPrintAgent {
             filter: `armazem_id=eq.${this.armazemId}`,
           },
           (payload) => {
+            if (!this.isRunning) return;
             logger.debug('Evento Realtime recebido: novo job na fila');
             // Dispara processamento imediato (sem esperar o polling)
             this.processarJobsPendentes().catch(err => {
@@ -367,7 +467,7 @@ class LogiTrackPrintAgent {
    */
   iniciarRealtimeTemplates() {
     try {
-      const supabase = getClient();
+      const supabase = this.cliente || getClient();
       if (!supabase) {
         logger.warn('Supabase client não disponível para Realtime de templates');
         return;
@@ -384,6 +484,7 @@ class LogiTrackPrintAgent {
             filter: `tenant_id=eq.${this.tenantId}`,
           },
           (payload) => {
+            if (!this.isRunning) return;
             const evento = payload.eventType;
             const templateId = payload.new?.id || payload.old?.id || '';
             logger.info(`🔄 Template ${evento} (${templateId.substring(0, 8)}) — recarregando cache...`);
@@ -471,8 +572,9 @@ class LogiTrackPrintAgent {
     try {
       // Obter status atualizado das impressoras
       const impressorasStatus = await verificarTodasImpressoras(this.impressoras);
+      this.publicarImpressoras(impressorasStatus);
 
-      await callRpc('registrar_heartbeat_agent', {
+      const resposta = await callRpc('registrar_heartbeat_agent', {
         p_agent_id: config.agentId,
         p_versao: config.version,
         p_hostname: os.hostname(),
@@ -481,10 +583,34 @@ class LogiTrackPrintAgent {
         p_impressoras_status: impressorasStatus,
       });
 
+      if (naoAutorizado(resposta)) {
+        this.marcarDesativado();
+        return;
+      }
+
+      estado.registrarContato();
+      if (this.isRunning) estado.definirFase('conectado');
       logger.debug(`💓 Heartbeat enviado — ${impressorasStatus.filter(i => i.status === 'ONLINE').length}/${impressorasStatus.length} impressoras online`);
     } catch (err) {
       logger.error(`Erro ao enviar heartbeat: ${err.message}`);
+      if (this.isRunning) estado.definirFase('sem_conexao', 'Sem conexão com o WMS. Tentando de novo.');
     }
+  }
+
+  /**
+   * Atualiza a lista de impressoras mostrada no painel do aplicativo.
+   */
+  publicarImpressoras(statusList) {
+    const porId = Object.fromEntries((statusList || []).map((s) => [s.impressora_id, s.status]));
+    estado.definirImpressoras(this.impressoras.map((imp) => ({
+      id: imp.id,
+      nome: imp.nome,
+      codigo: imp.codigo,
+      tipo_conexao: imp.tipo_conexao,
+      endereco: imp.tipo_conexao === 'REDE' ? `${imp.endereco_ip}:${imp.porta || 9100}` : (imp.nome_sistema || null),
+      linguagem: imp.linguagem,
+      status: porId[imp.id] || 'DESCONHECIDO',
+    })));
   }
 
   // ============================================================
@@ -505,6 +631,7 @@ class LogiTrackPrintAgent {
 
   async verificarImpressoras() {
     const resultados = await verificarTodasImpressoras(this.impressoras);
+    this.publicarImpressoras(resultados);
     for (const r of resultados) {
       const imp = this.impressorasMap[r.impressora_id];
       const emoji = r.status === 'ONLINE' ? '🟢' : '🔴';
@@ -533,3 +660,5 @@ class LogiTrackPrintAgent {
 }
 
 module.exports = LogiTrackPrintAgent;
+module.exports.AgenteDesativadoError = AgenteDesativadoError;
+module.exports.naoAutorizado = naoAutorizado;

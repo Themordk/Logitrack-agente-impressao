@@ -1,0 +1,74 @@
+name: Agente de impressão — testes e compilação
+
+on:
+  push:
+    branches: [main, 'fase-*/**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agente-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  testes-linux:
+    name: Testes (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  windows:
+    name: Testes e executável (Windows)
+    needs: testes-linux
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      # No Windows os testes usam o DPAPI de verdade
+      - run: npm test
+
+      - name: Busca de impressoras (Get-Printer real)
+        shell: pwsh
+        run: node src/index.js --descobrir --json
+
+      - name: Compilar o executável
+        run: npm run build:win
+
+      - name: Conferir o executável
+        shell: pwsh
+        run: |
+          $env:LT_DATA_DIR = Join-Path $env:RUNNER_TEMP 'lt-dados'
+          .\dist\LogiTrackPrintAgent.exe --help
+          .\dist\LogiTrackPrintAgent.exe --status --json
+          .\dist\LogiTrackPrintAgent.exe --descobrir --json
+          if ($LASTEXITCODE -ne 0) { throw "busca de impressoras falhou no executável" }
+
+      - name: Registrar o sha256
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash dist\LogiTrackPrintAgent.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  LogiTrackPrintAgent.exe" | Out-File -Encoding ascii dist\LogiTrackPrintAgent.exe.sha256
+          "sha256: $hash" >> $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LogiTrackPrintAgent-${{ github.sha }}
+          path: |
+            dist/LogiTrackPrintAgent.exe
+            dist/LogiTrackPrintAgent.exe.sha256
+          retention-days: 30

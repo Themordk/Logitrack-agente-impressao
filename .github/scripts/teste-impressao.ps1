@@ -47,9 +47,14 @@ function Testar-Leva([string]$Modo) {
   try {
     $extra = @()
     if ($Modo -eq 'um-a-um') { $extra = @('--um-a-um') }
-    $json = & $Exe --imprimir-teste "--impressora=$impressora" --linguagem=EPL --lote=40 --json @extra | Select-Object -Last 1
-    if ($LASTEXITCODE -ne 0) { throw "leva $Modo falhou: $json" }
-    $r = $json | ConvertFrom-Json
+    $linhas = @(& $Exe --imprimir-teste "--impressora=$impressora" --linguagem=EPL --lote=40 --json @extra)
+    $codigo = $LASTEXITCODE
+    # O JSON sai formatado em várias linhas, depois do log: começa na última linha "{".
+    $inicio = -1
+    for ($k = 0; $k -lt $linhas.Count; $k++) { if ("$($linhas[$k])".Trim() -eq '{') { $inicio = $k } }
+    if ($inicio -lt 0) { throw "leva ${Modo}: sem resposta JSON: $($linhas -join ' / ')" }
+    $r = ($linhas[$inicio..($linhas.Count - 1)] -join "`n") | ConvertFrom-Json
+    if ($codigo -ne 0) { throw "leva $Modo falhou: $($r.mensagem) $($r.falhas -join ' | ')" }
 
     $fim = (Get-Date).AddSeconds(30)
     do { Start-Sleep -Milliseconds 300; $jobs = @(Get-PrintJob -PrinterName $impressora | Sort-Object Id) } while ((Get-Date) -lt $fim -and $jobs.Count -lt 40)

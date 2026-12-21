@@ -14,7 +14,8 @@
 
 const { config } = require('./config');
 const { initSupabase, encerrarSupabase, callRpc, getClient } = require('./supabase');
-const { enviarParaImpressora, verificarTodasImpressoras } = require('./printer');
+const printer = require('./printer');
+const { enviarParaImpressora, verificarTodasImpressoras } = printer;
 const { renderizarTemplate, atualizarCacheTemplates } = require('./renderer');
 const { gerarEtiquetaTeste } = require('./etiqueta-teste');
 const estado = require('./estado');
@@ -58,6 +59,10 @@ class LogiTrackPrintAgent {
     this.armazemId = null;
     this.isRunning = false;
     this.pollingTimer = null;
+    this.cicloAtual = null;               // Busca da fila em andamento (uma por vez)
+    this.buscarDeNovo = false;            // Pedido de busca chegou durante o ciclo
+    this.relatorioFila = [];              // Resultados ainda não enviados ao WMS
+    this.relatorioEnvio = null;           // Envio de resultados em andamento
     this.heartbeatTimer = null;
     this.printerCheckTimer = null;
     this.realtimeChannel = null;
@@ -243,10 +248,35 @@ class LogiTrackPrintAgent {
   }
 
   /**
-   * Busca e processa jobs pendentes.
-   * Chamada pelo polling e pelo Realtime.
+   * Busca e processa jobs pendentes. Chamada pelo polling e pelo Realtime.
+   *
+   * Um ciclo por vez (1.2.1): pedido que chega no meio de um ciclo só marca
+   * "buscar de novo", e o ciclo repete enquanto houver pedido ou a fila vier
+   * cheia. Assim uma leva grande não é dividida entre buscas que correm
+   * juntas e saem fora de ordem.
    */
-  async processarJobsPendentes() {
+  processarJobsPendentes() {
+    if (this.cicloAtual) {
+      this.buscarDeNovo = true;
+      return this.cicloAtual;
+    }
+    this.cicloAtual = (async () => {
+      try {
+        let repetir = true;
+        while (repetir && this.isRunning) {
+          this.buscarDeNovo = false;
+          const qtd = await this.executarCiclo();
+          repetir = this.buscarDeNovo || qtd >= config.jobsPerCycle;
+        }
+      } finally {
+        this.cicloAtual = null;
+      }
+    })();
+    return this.cicloAtual;
+  }
+
+  /** Um ciclo: busca até jobsPerCycle trabalhos e imprime. Devolve quantos vieram. */
+  async executarCiclo() {
     try {
       const resultado = await callRpc('buscar_jobs_pendentes', {
         p_agent_id: config.agentId,
@@ -255,59 +285,157 @@ class LogiTrackPrintAgent {
 
       if (naoAutorizado(resultado)) {
         this.marcarDesativado();
-        return;
+        return 0;
       }
       if (!resultado?.success) {
         logger.warn(`Falha ao buscar jobs: ${resultado?.error}`);
-        return;
+        return 0;
       }
       estado.registrarContato();
 
       const jobs = resultado.jobs || [];
-      if (jobs.length === 0) return;
+      if (jobs.length === 0) return 0;
 
       logger.info(`📋 ${jobs.length} job(s) pendente(s) encontrado(s)`);
 
-      // Processar cada job
-      const resultados = [];
+      // Uma fila por impressora, na ordem que o banco entregou (prioridade,
+      // depois chegada). Impressoras diferentes andam em paralelo: uma
+      // travada não segura as outras.
+      const porImpressora = new Map();
       for (const job of jobs) {
-        const res = await this.processarJob(job);
-        resultados.push(res);
-        estado.registrarImpressao({
-          jobId: job.id,
-          impressora: this.impressorasMap[job.impressora_id]?.nome || 'Impressora desconhecida',
-          tipo: job.tipo_documento_origem || 'Etiqueta',
-          status: res.status === 'IMPRESSO' ? 'impressa' : 'falhou',
-          mensagem: res.status === 'IMPRESSO' ? null : res.erro_mensagem,
-        });
+        if (!porImpressora.has(job.impressora_id)) porImpressora.set(job.impressora_id, []);
+        porImpressora.get(job.impressora_id).push(job);
       }
-
-      // Reportar resultados em batch
-      if (resultados.length > 0) {
-        try {
-          await callRpc('atualizar_status_jobs_batch', {
-            p_resultados: resultados,
-          });
-        } catch (batchErr) {
-          // Fallback: reportar um a um
-          logger.warn('Batch update falhou, reportando individualmente...');
-          for (const res of resultados) {
-            try {
-              await callRpc('atualizar_status_job', {
-                p_job_id: res.job_id,
-                p_status: res.status,
-                p_comando_gerado: res.comando_gerado || null,
-                p_erro_mensagem: res.erro_mensagem || null,
-              });
-            } catch (singleErr) {
-              logger.error(`Falha ao reportar job ${res.job_id}: ${singleErr.message}`);
-            }
-          }
-        }
-      }
+      await Promise.all([...porImpressora.entries()].map(([id, lista]) => this.imprimirLeva(id, lista)));
+      await this.esvaziarRelatorio();
+      return jobs.length;
     } catch (err) {
       logger.error(`Erro ao processar jobs pendentes: ${err.message}`);
       estado.definirFase('sem_conexao', 'Sem conexão com o WMS. Tentando de novo.');
+      await this.esvaziarRelatorio().catch(() => {});
+      return 0;
+    }
+  }
+
+  /**
+   * Imprime a leva de uma impressora: monta as etiquetas e manda tudo de uma
+   * vez (printer.enviarLoteParaImpressora). Cada resultado vai para o WMS
+   * assim que a etiqueta sai.
+   */
+  async imprimirLeva(impressoraId, jobs) {
+    let impressora = this.impressorasMap[impressoraId];
+    // Impressora cadastrada no WMS depois que o agente iniciou: recarrega a
+    // lista antes de desistir dos pedidos.
+    if (!impressora) {
+      logger.info(`Impressora ${impressoraId} ainda não conhecida — recarregando a lista do WMS...`);
+      await this.recarregarConfiguracao();
+      impressora = this.impressorasMap[impressoraId];
+    }
+
+    const prontos = [];
+    for (const job of jobs) {
+      this.stats.jobsProcessados++;
+      logger.info(`🖨️  Processando job ${job.id.substring(0, 8)}... → ${impressora?.nome || 'impressora desconhecida'} (tentativa ${job.tentativa})`);
+      if (!impressora) {
+        logger.error(`Impressora ${impressoraId} não encontrada no agent`);
+        this.concluirJob(job, impressora, { job_id: job.id, status: 'ERRO', erro_mensagem: 'Impressora não encontrada na configuração do agent' });
+        continue;
+      }
+      const render = await renderizarTemplate(job.template_id, job.dados, impressora.linguagem || 'ZPL');
+      if (!render.success) {
+        logger.error(`Erro ao renderizar template: ${render.erro}`);
+        this.concluirJob(job, impressora, { job_id: job.id, status: 'ERRO', erro_mensagem: `Erro de renderização: ${render.erro}` });
+        continue;
+      }
+      prontos.push({ job, render });
+    }
+    if (prontos.length === 0) return;
+
+    await printer.enviarLoteParaImpressora(
+      impressora,
+      prontos.map(({ job, render }) => ({ comando: render.comando, copias: job.quantidade_copias || 1 })),
+      (i, r) => {
+        const { job, render } = prontos[i];
+        this.concluirJob(job, impressora, this.resultadoImpressao(job, impressora, render, r));
+      }
+    );
+  }
+
+  /** Resultado de uma etiqueta enviada, no formato de atualizar_status_job. */
+  resultadoImpressao(job, impressora, render, r) {
+    if (r.success) {
+      logger.info(`✅ Job ${job.id.substring(0, 8)} impresso com sucesso em "${impressora.nome}"`);
+      const vazios = render.camposVazios || [];
+      if (vazios.length > 0) {
+        logger.warn(`⚠️  Job ${job.id.substring(0, 8)} impresso com campos sem valor: ${vazios.join(', ')}`);
+      }
+      return {
+        job_id: job.id,
+        status: 'IMPRESSO',
+        comando_gerado: render.comando,
+        // Aviso, não erro: a etiqueta saiu, mas com campos em branco (A29/AG3)
+        erro_mensagem: vazios.length > 0 ? `AVISO: campos sem valor: ${vazios.join(', ')}` : null,
+      };
+    }
+    logger.error(`❌ Job ${job.id.substring(0, 8)} falhou: ${r.message}`);
+    return { job_id: job.id, status: 'ERRO', comando_gerado: render.comando, erro_mensagem: r.message };
+  }
+
+  /** Conta, mostra no aplicativo e manda o resultado para o WMS. */
+  concluirJob(job, impressora, res) {
+    if (res.status === 'IMPRESSO') this.stats.jobsImpressos++;
+    else this.stats.jobsErro++;
+    estado.registrarImpressao({
+      jobId: job.id,
+      impressora: impressora?.nome || 'Impressora desconhecida',
+      tipo: job.tipo_documento_origem || 'Etiqueta',
+      status: res.status === 'IMPRESSO' ? 'impressa' : 'falhou',
+      mensagem: res.status === 'IMPRESSO' ? null : res.erro_mensagem,
+    });
+    this.relatorioFila.push(res);
+    this.dispararRelatorio();
+  }
+
+  /**
+   * Envia ao WMS os resultados assim que chegam (1.2.1). Enquanto um envio
+   * está em andamento, os próximos se juntam e vão no seguinte: na prática,
+   * cada etiqueta é avisada logo depois de sair, com poucas chamadas.
+   */
+  dispararRelatorio() {
+    if (this.relatorioEnvio || this.relatorioFila.length === 0) return;
+    const lote = this.relatorioFila.splice(0);
+    this.relatorioEnvio = this.enviarRelatorio(lote).finally(() => {
+      this.relatorioEnvio = null;
+      this.dispararRelatorio();
+    });
+  }
+
+  async enviarRelatorio(resultados) {
+    try {
+      await callRpc('atualizar_status_jobs_batch', { p_resultados: resultados });
+    } catch (batchErr) {
+      // Fallback: reportar um a um
+      logger.warn('Batch update falhou, reportando individualmente...');
+      for (const res of resultados) {
+        try {
+          await callRpc('atualizar_status_job', {
+            p_job_id: res.job_id,
+            p_status: res.status,
+            p_comando_gerado: res.comando_gerado || null,
+            p_erro_mensagem: res.erro_mensagem || null,
+          });
+        } catch (singleErr) {
+          logger.error(`Falha ao reportar job ${res.job_id}: ${singleErr.message}`);
+        }
+      }
+    }
+  }
+
+  /** Espera todos os resultados pendentes chegarem ao WMS. */
+  async esvaziarRelatorio() {
+    while (this.relatorioEnvio || this.relatorioFila.length > 0) {
+      if (!this.relatorioEnvio) this.dispararRelatorio();
+      await this.relatorioEnvio;
     }
   }
 
@@ -449,83 +577,7 @@ class LogiTrackPrintAgent {
     }
   }
 
-  /**
-   * Processa um único job: renderiza template e envia para impressora.
-   */
-  async processarJob(job) {
-    let impressora = this.impressorasMap[job.impressora_id];
-    this.stats.jobsProcessados++;
 
-    // Impressora cadastrada no WMS depois que o agente iniciou: recarrega a
-    // lista antes de desistir do pedido.
-    if (!impressora) {
-      logger.info(`Impressora ${job.impressora_id} ainda não conhecida — recarregando a lista do WMS...`);
-      await this.recarregarConfiguracao();
-      impressora = this.impressorasMap[job.impressora_id];
-    }
-
-    logger.info(`🖨️  Processando job ${job.id.substring(0, 8)}... → ${impressora?.nome || 'impressora desconhecida'} (tentativa ${job.tentativa})`);
-
-    // 1. Verificar se a impressora existe na config
-    if (!impressora) {
-      this.stats.jobsErro++;
-      logger.error(`Impressora ${job.impressora_id} não encontrada no agent`);
-      return {
-        job_id: job.id,
-        status: 'ERRO',
-        erro_mensagem: 'Impressora não encontrada na configuração do agent',
-      };
-    }
-
-    // 2. Renderizar template
-    const renderResult = await renderizarTemplate(
-      job.template_id,
-      job.dados,
-      impressora.linguagem || 'ZPL'
-    );
-
-    if (!renderResult.success) {
-      this.stats.jobsErro++;
-      logger.error(`Erro ao renderizar template: ${renderResult.erro}`);
-      return {
-        job_id: job.id,
-        status: 'ERRO',
-        erro_mensagem: `Erro de renderização: ${renderResult.erro}`,
-      };
-    }
-
-    // 3. Enviar para impressora
-    const printResult = await enviarParaImpressora(
-      impressora,
-      renderResult.comando,
-      job.quantidade_copias || 1
-    );
-
-    if (printResult.success) {
-      this.stats.jobsImpressos++;
-      logger.info(`✅ Job ${job.id.substring(0, 8)} impresso com sucesso em "${impressora.nome}"`);
-      const vazios = renderResult.camposVazios || [];
-      if (vazios.length > 0) {
-        logger.warn(`⚠️  Job ${job.id.substring(0, 8)} impresso com campos sem valor: ${vazios.join(', ')}`);
-      }
-      return {
-        job_id: job.id,
-        status: 'IMPRESSO',
-        comando_gerado: renderResult.comando,
-        // Aviso, não erro: a etiqueta saiu, mas com campos em branco (A29/AG3)
-        erro_mensagem: vazios.length > 0 ? `AVISO: campos sem valor: ${vazios.join(', ')}` : null,
-      };
-    } else {
-      this.stats.jobsErro++;
-      logger.error(`❌ Job ${job.id.substring(0, 8)} falhou: ${printResult.message}`);
-      return {
-        job_id: job.id,
-        status: 'ERRO',
-        comando_gerado: renderResult.comando,
-        erro_mensagem: printResult.message,
-      };
-    }
-  }
 
   // ============================================================
   // REALTIME — RECEBE EVENTOS INSTANTÂNEOS DE JOBS

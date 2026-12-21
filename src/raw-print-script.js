@@ -11,10 +11,8 @@
  * depender da página de código do console).
  */
 
-const SCRIPT_RAW = String.raw`
-$ErrorActionPreference = 'Stop'
-try {
-Add-Type -TypeDefinition @'
+// Acesso ao spooler (winspool.drv), compilado uma vez por processo do PowerShell.
+const TIPO_RAW = String.raw`Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 
@@ -81,7 +79,12 @@ public class LtRawPrinter
         finally { ClosePrinter(h); }
     }
 }
-'@
+'@`;
+
+const SCRIPT_RAW = String.raw`
+$ErrorActionPreference = 'Stop'
+try {
+` + TIPO_RAW + String.raw`
   $dados = [System.IO.File]::ReadAllBytes($env:LT_ARQUIVO)
   Write-Output ([LtRawPrinter]::Enviar($env:LT_IMPRESSORA, $dados, $env:LT_DOCUMENTO))
 } catch {
@@ -89,4 +92,37 @@ public class LtRawPrinter
 }
 `;
 
-module.exports = { SCRIPT_RAW };
+/**
+ * Lote: um PowerShell para a leva inteira de uma impressora. Compila o acesso
+ * ao spooler uma vez e envia cada arquivo como um documento separado, na
+ * ordem da lista ($env:LT_LISTA, um caminho por linha). Para cada arquivo
+ * escreve na hora uma linha "OK:<indice>:<bytes>" ou "ERRO:<indice>:<motivo>",
+ * para o agente avisar o WMS sem esperar o fim da leva.
+ */
+const SCRIPT_RAW_LOTE = String.raw`
+$ErrorActionPreference = 'Stop'
+try {
+` + TIPO_RAW + String.raw`
+} catch {
+  [Console]::Out.WriteLine('FALHA:' + ($_.Exception.Message -replace '[\r\n]+', ' '))
+  [Console]::Out.Flush()
+  exit 1
+}
+$arquivos = [System.IO.File]::ReadAllLines($env:LT_LISTA, [System.Text.Encoding]::UTF8)
+for ($i = 0; $i -lt $arquivos.Length; $i++) {
+  try {
+    $dados = [System.IO.File]::ReadAllBytes($arquivos[$i])
+    $r = [LtRawPrinter]::Enviar($env:LT_IMPRESSORA, $dados, $env:LT_DOCUMENTO)
+  } catch {
+    $r = 'ERRO:' + $_.Exception.Message
+  }
+  if ($r.StartsWith('OK:')) {
+    [Console]::Out.WriteLine('OK:' + $i + ':' + $r.Substring(3))
+  } else {
+    [Console]::Out.WriteLine('ERRO:' + $i + ':' + ($r.Substring(5) -replace '[\r\n]+', ' '))
+  }
+  [Console]::Out.Flush()
+}
+`;
+
+module.exports = { SCRIPT_RAW, SCRIPT_RAW_LOTE };

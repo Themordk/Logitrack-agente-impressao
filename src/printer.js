@@ -18,7 +18,8 @@ const os = require('os');
 const logger = require('./logger');
 const POWERSHELL_EXE = require('./powershell-path');
 const powershell = require('./powershell');
-const { SCRIPT_RAW } = require('./raw-print-script');
+const { SCRIPT_RAW, SCRIPT_RAW_LOTE } = require('./raw-print-script');
+const crypto = require('crypto');
 
 const TCP_CONNECT_TIMEOUT = 5000;
 const TCP_WRITE_TIMEOUT = 10000;
@@ -223,7 +224,7 @@ function enviarViaSpooler(nomeSistema, comando) {
 
   // Linux: usar lp
   return new Promise(async (resolve) => {
-    const tmpFile = path.join(os.tmpdir(), `logitrack_${Date.now()}.bin`);
+    const tmpFile = path.join(os.tmpdir(), `logitrack_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.bin`);
     try {
       fs.writeFileSync(tmpFile, comando, { encoding: 'utf8' });
       const result = await execFilePromise('lp', ['-d', nomeSistema, '-o', 'raw', tmpFile], CMD_TIMEOUT);
@@ -253,7 +254,7 @@ function enviarViaSpooler(nomeSistema, comando) {
 
 function enviarViaRawPrint(printerName, comando) {
   return new Promise(async (resolve) => {
-    const tmpFile = path.join(os.tmpdir(), `logitrack_${Date.now()}.bin`);
+    const tmpFile = path.join(os.tmpdir(), `logitrack_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.bin`);
 
     try {
       fs.writeFileSync(tmpFile, comando, { encoding: 'utf8' });
@@ -491,12 +492,121 @@ function execFilePromise(file, args, timeout = CMD_TIMEOUT, extraEnv) {
 /**
  * Remove arquivo temporário silenciosamente.
  */
+// ============================================================
+// LOTE: várias etiquetas para a mesma impressora (1.2.1)
+// ============================================================
+
+/** Tempo máximo do PowerShell de um lote: base + um tanto por etiqueta. */
+function tempoLote(qtd) {
+  return CMD_TIMEOUT + qtd * 3000;
+}
+
+/**
+ * Envia uma leva de etiquetas para UMA impressora, na ordem da lista.
+ * Impressora local/USB no Windows: um único PowerShell para a leva inteira
+ * (o acesso ao spooler é preparado uma vez), cada etiqueta como um documento
+ * do spooler. Rede (porta 9100), compartilhamento e Linux: uma a uma, que já
+ * não abrem programa por etiqueta.
+ *
+ * aoConcluir(indice, { success, message }) é chamado assim que cada etiqueta
+ * sai, para o agente avisar o WMS sem esperar o fim da leva. Toda etiqueta
+ * recebe exatamente uma resposta. Nunca rejeita.
+ *
+ * @param {object} impressora
+ * @param {{ comando: string, copias?: number }[]} itens
+ * @param {(indice: number, r: { success: boolean, message: string }) => void} aoConcluir
+ */
+async function enviarLoteParaImpressora(impressora, itens, aoConcluir) {
+  const respondidos = new Set();
+  const responder = (i, r) => {
+    if (respondidos.has(i) || i < 0 || i >= itens.length) return;
+    respondidos.add(i);
+    try { aoConcluir(i, r); } catch (err) { logger.error(`Erro ao registrar etiqueta ${i}: ${err.message}`); }
+  };
+  if (itens.length === 0) return;
+
+  const nomeSistema = normalizeUncPath(impressora.nome_sistema);
+  const usaSpoolerLocal = os.platform() === 'win32'
+    && !(impressora.tipo_conexao === 'REDE' && impressora.endereco_ip && !isUncPath(impressora.endereco_ip))
+    && !(nomeSistema && isUncPath(nomeSistema))
+    && !(impressora.endereco_ip && isUncPath(impressora.endereco_ip))
+    && !!nomeSistema;
+
+  if (!usaSpoolerLocal || itens.length === 1) {
+    for (let i = 0; i < itens.length; i++) {
+      responder(i, await enviarParaImpressora(impressora, itens[i].comando, itens[i].copias || 1));
+    }
+    return;
+  }
+
+  if (!nomeSeguro(impressora.nome_sistema)) {
+    const r = {
+      success: false,
+      message: `Impressora "${impressora.nome}" com nome/endereço inválido (caracteres não permitidos). Corrija o cadastro da impressora.`,
+    };
+    itens.forEach((_, i) => responder(i, r));
+    return;
+  }
+
+  let pasta;
+  try {
+    pasta = fs.mkdtempSync(path.join(os.tmpdir(), 'logitrack_lote_'));
+    const arquivos = itens.map((item, i) => {
+      const copias = item.copias || 1;
+      const comando = copias > 1 ? Array(copias).fill(item.comando).join('\n') : item.comando;
+      const arquivo = path.join(pasta, `${String(i).padStart(4, '0')}.bin`);
+      fs.writeFileSync(arquivo, comando, { encoding: 'utf8' });
+      return arquivo;
+    });
+    const lista = path.join(pasta, 'lista.txt');
+    fs.writeFileSync(lista, arquivos.join('\r\n'), { encoding: 'utf8' });
+
+    const bytes = itens.reduce((s, it) => s + it.comando.length * (it.copias || 1), 0);
+    logger.info(`📤 Lote de ${itens.length} etiqueta(s) para "${impressora.nome}" (${bytes} bytes) pelo spooler`);
+    let falhaGeral = null;
+    const r = await powershell.transmitir(SCRIPT_RAW_LOTE, {
+      env: { LT_IMPRESSORA: nomeSistema, LT_LISTA: lista, LT_DOCUMENTO: 'LogiTrack_Label' },
+      timeout: tempoLote(itens.length),
+      aoLinha: (linha) => {
+        const m = /^(OK|ERRO):(\d+):(.*)$/.exec(linha);
+        if (m) {
+          const i = Number(m[2]);
+          if (m[1] === 'OK') responder(i, { success: true, message: `Impresso RAW em "${nomeSistema}": ${m[3]} bytes` });
+          else responder(i, { success: false, message: `Erro RAW print "${nomeSistema}": ${m[3]}` });
+        } else if (linha.startsWith('FALHA:')) {
+          falhaGeral = linha.slice(6);
+        }
+      },
+    });
+
+    const motivo = falhaGeral
+      || (r.tempoEsgotado ? 'o Windows não confirmou a etiqueta a tempo' : null)
+      || r.erro || r.stderr || 'o Windows não confirmou a etiqueta';
+    let semResposta = 0;
+    itens.forEach((_, i) => {
+      if (!respondidos.has(i)) {
+        semResposta++;
+        responder(i, { success: false, message: `Erro RAW print "${nomeSistema}": ${motivo}` });
+      }
+    });
+    if (semResposta > 0) logger.error(`❌ ${semResposta} etiqueta(s) sem confirmação em "${nomeSistema}": ${motivo}`);
+  } catch (err) {
+    logger.error(`Exceção no lote para "${impressora.nome}": ${err.message}`);
+    itens.forEach((_, i) => responder(i, { success: false, message: `Erro ao imprimir em "${impressora.nome}": ${err.message}` }));
+  } finally {
+    if (pasta) {
+      try { fs.rmSync(pasta, { recursive: true, force: true }); } catch (_) {}
+    }
+  }
+}
+
 function limparTmp(filePath) {
   try { fs.unlinkSync(filePath); } catch (_) {}
 }
 
 module.exports = {
   enviarParaImpressora,
+  enviarLoteParaImpressora,
   nomeSeguro,
   verificarImpressoraRede,
   verificarTodasImpressoras,

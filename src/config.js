@@ -64,7 +64,7 @@ const config = {
   printerCheckIntervalMs: inteiro(loadedConfig.PRINTER_CHECK_INTERVAL_MS || process.env.PRINTER_CHECK_INTERVAL_MS, 60000),
 
   // Jobs
-  jobsPerCycle: inteiro(loadedConfig.JOBS_PER_CYCLE || process.env.JOBS_PER_CYCLE, 10),
+  jobsPerCycle: inteiro(loadedConfig.JOBS_PER_CYCLE || process.env.JOBS_PER_CYCLE, 30),
 
   // Proxy: PROXY_URL na configuração tem prioridade sobre o proxy do Windows
   proxyUrl: loadedConfig.PROXY_URL || process.env.LT_PROXY_URL || '',

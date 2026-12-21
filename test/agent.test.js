@@ -21,6 +21,8 @@ const chamadasRpc = [];
 const falhasRpc = {};
 const clientesFechados = [];
 const enviados = [];
+const lotes = [];
+const controleLote = { antesDe: null };
 
 function simular(caminho, exportacoes) {
   const resolvido = require.resolve(caminho);
@@ -49,6 +51,14 @@ simular('../src/supabase', {
 simular('../src/printer', {
   verificarTodasImpressoras: async (lista) => lista.map((i) => ({ impressora_id: i.id, status: 'ONLINE' })),
   enviarParaImpressora: async (imp, comando) => { enviados.push({ imp: imp.nome, comando }); return { success: true, message: 'ok' }; },
+  enviarLoteParaImpressora: async (imp, itens, aoConcluir) => {
+    lotes.push({ imp: imp.nome, qtd: itens.length });
+    for (let i = 0; i < itens.length; i++) {
+      if (controleLote.antesDe) await controleLote.antesDe(imp, i);
+      enviados.push({ imp: imp.nome, comando: itens[i].comando });
+      aoConcluir(i, { success: true, message: 'ok' });
+    }
+  },
   nomeSeguro: () => true,
 });
 
@@ -117,8 +127,12 @@ test('impressora cadastrada depois do início: recarrega e imprime', async () =>
     impressoras: [...respostas.obter_config_impressao.impressoras, { id: 'imp-nova', nome: 'ilha-rec', tipo_conexao: 'USB', nome_sistema: 'ilha-rec', linguagem: 'ZPL' }],
   };
   respostas.obter_template_renderizado = { success: true, comando: '^XA^XZ', linguagem: 'ZPL' };
-  const r = await a.processarJob({ id: 'job-1', impressora_id: 'imp-nova', template_id: 'tpl', dados: {}, tentativa: 1 });
-  assert.notStrictEqual(r.erro_mensagem, 'Impressora não encontrada na configuração do agent');
+  respostas.buscar_jobs_pendentes = { success: true, jobs: [{ id: 'job-1', impressora_id: 'imp-nova', template_id: 'tpl', dados: {}, tentativa: 1 }] };
+  chamadasRpc.length = 0;
+  await a.processarJobsPendentes();
+  respostas.buscar_jobs_pendentes = { success: true, jobs: [] };
+  const relatorio = chamadasRpc.filter((c) => c.nome === 'atualizar_status_jobs_batch').flatMap((c) => c.params.p_resultados);
+  assert.deepStrictEqual(relatorio.map((r) => [r.job_id, r.status]), [['job-1', 'IMPRESSO']]);
   assert.ok(a.impressorasMap['imp-nova'], 'a impressora nova deveria estar no mapa');
   await a.parar();
 });
@@ -232,4 +246,86 @@ test('impressoras encontradas: guarda antes de conectar, envia só campos conhec
   delete falhasRpc.registrar_impressoras_descobertas;
   await a.parar();
   await b.parar();
+});
+
+
+test('1.2.1: uma busca por vez, leva em ordem por impressora, impressoras em paralelo e aviso ao WMS a cada etiqueta', async () => {
+  const antes = respostas.obter_config_impressao;
+  respostas.obter_config_impressao = {
+    ...antes,
+    impressoras: [
+      { id: 'impA', nome: 'A', tipo_conexao: 'USB', nome_sistema: 'A', linguagem: 'ZPL' },
+      { id: 'impB', nome: 'B', tipo_conexao: 'USB', nome_sistema: 'B', linguagem: 'ZPL' },
+    ],
+  };
+  respostas.obter_template_renderizado = { success: true, comando: '^XA^XZ', linguagem: 'ZPL' };
+  const a = new Agente();
+  await a.iniciar();
+
+  const job = (id, imp) => ({ id, impressora_id: imp, template_id: 'tpl', dados: {}, tentativa: 1 });
+  respostas.buscar_jobs_pendentes = { success: true, jobs: [job('a1', 'impA'), job('b1', 'impB'), job('a2', 'impA'), job('a3', 'impA')] };
+  chamadasRpc.length = 0;
+  enviados.length = 0;
+  lotes.length = 0;
+
+  // A impressora A espera a "liberação" antes da 2ª etiqueta; B não espera.
+  let liberar;
+  const portao = new Promise((r) => { liberar = r; });
+  const vistoAntesDaSegunda = [];
+  controleLote.antesDe = async (imp, i) => {
+    if (imp.nome === 'A' && i === 1) {
+      await new Promise((r) => setTimeout(r, 20));
+      vistoAntesDaSegunda.push(...chamadasRpc.filter((c) => c.nome === 'atualizar_status_jobs_batch').flatMap((c) => c.params.p_resultados.map((x) => x.job_id)));
+      await portao;
+    }
+  };
+
+  const ciclo1 = a.processarJobsPendentes();
+  await new Promise((r) => setTimeout(r, 40));
+  // Polling e Realtime chamam de novo no meio do ciclo: não abre outra busca.
+  const ciclo2 = a.processarJobsPendentes();
+  const ciclo3 = a.processarJobsPendentes();
+  assert.strictEqual(ciclo2, ciclo1);
+  assert.strictEqual(ciclo3, ciclo1);
+  assert.strictEqual(chamadasRpc.filter((c) => c.nome === 'buscar_jobs_pendentes').length, 1, 'só uma busca enquanto a leva imprime');
+  assert.ok(enviados.some((e) => e.imp === 'B'), 'a impressora B não espera a A');
+  assert.ok(vistoAntesDaSegunda.includes('a1'), 'a 1ª etiqueta da A vai para o WMS antes da 2ª sair');
+
+  respostas.buscar_jobs_pendentes = { success: true, jobs: [] };
+  liberar();
+  await ciclo1;
+  controleLote.antesDe = null;
+
+  assert.deepStrictEqual(enviados.filter((e) => e.imp === 'A').length, 3);
+  assert.deepStrictEqual(lotes.map((l) => `${l.imp}:${l.qtd}`).sort(), ['A:3', 'B:1'], 'um lote por impressora');
+  const ordem = chamadasRpc.filter((c) => c.nome === 'atualizar_status_jobs_batch').flatMap((c) => c.params.p_resultados.map((x) => x.job_id));
+  assert.deepStrictEqual(ordem.filter((id) => id.startsWith('a')), ['a1', 'a2', 'a3'], 'ordem da leva mantida');
+  assert.strictEqual(new Set(ordem).size, 4, 'cada etiqueta avisada uma vez');
+  assert.strictEqual(chamadasRpc.filter((c) => c.nome === 'buscar_jobs_pendentes').length, 2, 'um pedido no meio do ciclo vira uma nova busca no fim');
+
+  respostas.obter_config_impressao = antes;
+  await a.parar();
+});
+
+test('1.2.1: fila cheia busca de novo na hora, sem esperar o polling', async () => {
+  const { config } = require('../src/config');
+  const a = new Agente();
+  await a.iniciar();
+  respostas.obter_template_renderizado = { success: true, comando: 'N\nP1\n', linguagem: 'EPL' };
+  let rodada = 0;
+  const original = respostas.buscar_jobs_pendentes;
+  Object.defineProperty(respostas, 'buscar_jobs_pendentes', {
+    configurable: true,
+    get() {
+      rodada++;
+      if (rodada === 1) {
+        return { success: true, jobs: Array.from({ length: config.jobsPerCycle }, (_, i) => ({ id: `c${i}`, impressora_id: 'imp1', template_id: 't', dados: {}, tentativa: 1 })) };
+      }
+      return { success: true, jobs: rodada === 2 ? [{ id: 'resto', impressora_id: 'imp1', template_id: 't', dados: {}, tentativa: 1 }] : [] };
+    },
+  });
+  await a.processarJobsPendentes();
+  Object.defineProperty(respostas, 'buscar_jobs_pendentes', { configurable: true, writable: true, value: original });
+  assert.strictEqual(rodada, 2, 'buscou de novo porque a primeira veio cheia; parou quando veio menos que o limite');
+  await a.parar();
 });

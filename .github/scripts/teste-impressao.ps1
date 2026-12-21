@@ -34,3 +34,57 @@ try {
 } finally {
   Remove-Printer -Name $nome -ErrorAction SilentlyContinue
 }
+
+# Leva de 40 etiquetas (1.2.1): uma a uma (como na 1.2.0) e em lote. A porta
+# de arquivo sobrescreve a cada documento, então a impressora fica pausada: os
+# 40 documentos ficam na fila do Windows, onde são contados e lidos na ordem.
+function Testar-Leva([string]$Modo) {
+  $impressora = 'LT Teste Leva ' + (Get-Random)
+  $porta = Join-Path $env:RUNNER_TEMP ("leva-" + [guid]::NewGuid().ToString('N') + '.prn')
+  Add-PrinterPort -Name $porta
+  Add-Printer -Name $impressora -DriverName $driver -PortName $porta
+  Get-CimInstance Win32_Printer -Filter "Name='$impressora'" | Invoke-CimMethod -MethodName Pause | Out-Null
+  try {
+    $extra = @()
+    if ($Modo -eq 'um-a-um') { $extra = @('--um-a-um') }
+    $json = & $Exe --imprimir-teste "--impressora=$impressora" --linguagem=EPL --lote=40 --json @extra | Select-Object -Last 1
+    if ($LASTEXITCODE -ne 0) { throw "leva $Modo falhou: $json" }
+    $r = $json | ConvertFrom-Json
+
+    $fim = (Get-Date).AddSeconds(30)
+    do { Start-Sleep -Milliseconds 300; $jobs = @(Get-PrintJob -PrinterName $impressora | Sort-Object Id) } while ((Get-Date) -lt $fim -and $jobs.Count -lt 40)
+    if ($jobs.Count -ne 40) { throw "leva ${Modo}: a fila do Windows recebeu $($jobs.Count) de 40 documentos" }
+
+    $pasta = Join-Path $env:SystemRoot 'System32\spool\PRINTERS'
+    $numeros = foreach ($j in $jobs) {
+      $spl = Get-ChildItem -Path $pasta -Filter ('*{0:D5}.SPL' -f $j.Id) -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($spl) {
+        try {
+          $texto = [System.IO.File]::ReadAllText($spl.FullName)
+          $m = [regex]::Match($texto, 'CORE LogiTrack #(\d{3})')
+          if ($m.Success) { [int]$m.Groups[1].Value }
+        } catch { }
+      }
+    }
+    if (@($numeros).Count -eq 40) {
+      if (Compare-Object @($numeros) @(1..40) -SyncWindow 0) { throw "leva ${Modo}: etiquetas fora de ordem: $($numeros -join ',')" }
+      Write-Host "Leva ${Modo}: 40 documentos na fila, na ordem 1..40"
+    } else {
+      Write-Warning "Leva ${Modo}: 40 documentos na fila; ordem conferida só em $(@($numeros).Count) (arquivos do spooler indisponíveis)"
+    }
+    Write-Host "Leva ${Modo}: $($r.mensagem)"
+    return $r.ms
+  } finally {
+    Get-PrintJob -PrinterName $impressora -ErrorAction SilentlyContinue | Remove-PrintJob -ErrorAction SilentlyContinue
+    Remove-Printer -Name $impressora -ErrorAction SilentlyContinue
+  }
+}
+
+$msUmAUm = Testar-Leva 'um-a-um'
+$msLote = Testar-Leva 'lote'
+$linha = "| 40 etiquetas EPL | uma a uma (1.2.0): $([math]::Round($msUmAUm / 1000, 2)) s | em lote (1.2.1): $([math]::Round($msLote / 1000, 2)) s | $([math]::Round($msUmAUm / [math]::Max($msLote, 1), 1))x |"
+Write-Host $linha
+if ($env:GITHUB_STEP_SUMMARY) {
+  "### Tempo de uma leva no spooler do Windows`n`n| Leva | Antes | Depois | Ganho |`n| --- | --- | --- | --- |`n$linha`n" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+}
+if ($msLote -ge $msUmAUm) { throw "o lote ($msLote ms) não ficou mais rápido que uma a uma ($msUmAUm ms)" }

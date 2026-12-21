@@ -6,6 +6,11 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      versao_final:
+        description: 'Publicar a versão final (release v<versão>, sem "teste"). Só na main.'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -241,10 +246,14 @@ jobs:
 
 
   publicar-teste:
-    name: Publicar versão de teste (pre-release)
+    name: Publicar versão (teste ou final)
     # Tag v* enviada, ou commit com [publicar-teste] na mensagem (a tag é
-    # criada aqui: v<versão>-teste.<número da compilação>).
-    if: startsWith(github.ref, 'refs/tags/v') || contains(github.event.head_commit.message, '[publicar-teste]')
+    # criada aqui: v<versão>-teste.<número da compilação>). Versão final: rodar o
+    # workflow na main com versao_final = true (release v<versão>, sem pre-release).
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      contains(github.event.head_commit.message, '[publicar-teste]') ||
+      (github.event_name == 'workflow_dispatch' && inputs.versao_final && github.ref == 'refs/heads/main')
     needs: instalador
     runs-on: ubuntu-latest
     permissions:
@@ -254,10 +263,21 @@ jobs:
         with:
           name: instalador-${{ github.sha }}
           path: saida
-      - name: Criar a pre-release com o instalador
+      - name: Criar a release com o instalador
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSAO_FINAL: ${{ github.event_name == 'workflow_dispatch' && inputs.versao_final }}
         run: |
+          if [ "$VERSAO_FINAL" = "true" ]; then
+            VERSAO=$(ls saida/*.exe | sed -E 's/.*Setup-(.*)\.exe/\1/')
+            TAG="v${VERSAO}"
+            gh release create "$TAG" saida/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Agente de impressão $TAG" \
+              --notes "Instalador do agente de impressão para Windows 10 e 11 (64 bits), sem assinatura digital: o Windows pode mostrar o aviso do SmartScreen (Mais informações › Executar assim mesmo). Confira o arquivo com o sha256 ao lado. Novidades no CHANGELOG.md."
+            exit 0
+          fi
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             TAG="$GITHUB_REF_NAME"
           else

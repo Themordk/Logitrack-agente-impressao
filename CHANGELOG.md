@@ -1,6 +1,6 @@
 # CORE LogiTrack - Agente de impressão — Changelog
 
-## 1.2.0 — 2026-12-20 (Fase 1 do instalador: serviço pronto para ser instalado)
+## 1.2.0 — 2026-12-21 (instalador para Windows, aplicativo e serviço)
 
 ### Novidades
 - **Serviço sobe sem chave:** sem configuração, o agente fica em `aguardando_ativacao`

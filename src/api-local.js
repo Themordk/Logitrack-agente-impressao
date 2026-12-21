@@ -23,6 +23,7 @@
  *   POST /v1/impressoras/procurar   { rede?: boolean }
  *   GET  /v1/impressoras/descobertas
  *   POST /v1/impressoras/teste      { impressoraId }
+ *   POST /v1/impressoras/cadastrar  { nome, nome_sistema | endereco_ip, linguagem, … } → WMS
  *   POST /v1/recarregar
  */
 
@@ -154,6 +155,12 @@ function iniciarApiLocal({ porta, token, acoes, log = console }) {
         case 'POST /v1/impressoras/teste': {
           const corpo = await lerCorpo(req);
           const r = await acoes.teste(typeof corpo.impressoraId === 'string' ? corpo.impressoraId : '');
+          return responderAcao(res, r, 400);
+        }
+
+        case 'POST /v1/impressoras/cadastrar': {
+          const corpo = await lerCorpo(req);
+          const r = await acoes.cadastrarImpressora(corpo && typeof corpo === 'object' ? corpo : {});
           return responderAcao(res, r, 400);
         }
 

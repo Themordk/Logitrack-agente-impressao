@@ -19,7 +19,7 @@
  *     --descobrir [--rede] [--json]     lista as impressoras deste computador
  *     --imprimir-teste --impressora=NOME [--linguagem=EPL] [--json]
  *     --migrar [--de=PASTA] [--json]    importa a configuração antiga
- *     --trocar-chave --key=UUID [--json]  ativa com outra chave (administrador)
+ *     --trocar-chave --key=UUID [--json] [--resultado=ARQUIVO]  ativa com outra chave (administrador)
  *     --reset                           remove a configuração
  *     --install-service / --uninstall-service
  */
@@ -47,6 +47,9 @@ const FLAG_MIGRAR = tem('--migrar');
 const FLAG_JSON = tem('--json');
 const FLAG_KEY = valor('--key=');
 const PASTA_MIGRACAO = valor('--de=');
+// Arquivo onde gravar a resposta em JSON (troca de chave feita pelo aplicativo
+// com permissão de administrador, que não consegue ler a saída do processo).
+const ARQUIVO_RESULTADO = valor('--resultado=');
 
 const TERMINAL = Boolean(process.stdin.isTTY && process.stdout.isTTY);
 // Há uma janela de console (mesmo que a entrada não seja interativa)
@@ -56,6 +59,15 @@ const DUPLO_CLIQUE = CONSOLE && args.length === 0;
 
 function imprimirJson(objeto) {
   process.stdout.write(`${JSON.stringify(objeto, null, 2)}\n`);
+}
+
+function gravarResultado(objeto) {
+  if (!ARQUIVO_RESULTADO) return;
+  try {
+    fs.writeFileSync(ARQUIVO_RESULTADO, JSON.stringify(objeto), 'utf8');
+  } catch (_) {
+    // o aplicativo trata a falta do arquivo como erro desconhecido
+  }
 }
 
 // ============================================================
@@ -104,11 +116,13 @@ const path = require('path');
 const { PASTA_DADOS, ARQUIVO_TOKEN_API, ARQUIVO_DESCOBERTA } = require('./paths');
 
 const ESPERA_DESATIVADO_MS = 5 * 60 * 1000;
+const BUSCA_PERIODICA_MS = 6 * 60 * 60 * 1000;
 
 let agent = null;
 let servidorApi = null;
 let tentativas = 0;
 let timerNovaTentativa = null;
+let timerBuscaPeriodica = null;
 let ativando = false;
 let reiniciando = false;
 
@@ -209,6 +223,12 @@ let geracao = 0;
 
 async function iniciarAgente() {
   clearTimeout(timerNovaTentativa);
+  // Repete a busca a cada 6 h para a lista no WMS acompanhar impressoras ligadas depois
+  // (também depois de ativar pelo aplicativo).
+  if (!timerBuscaPeriodica) {
+    timerBuscaPeriodica = setInterval(buscarImpressorasEmSegundoPlano, BUSCA_PERIODICA_MS);
+    if (timerBuscaPeriodica.unref) timerBuscaPeriodica.unref();
+  }
   const minhaGeracao = ++geracao;
 
   if (agent) {
@@ -256,6 +276,7 @@ function buscarImpressorasEmSegundoPlano() {
   procurarImpressoras({ rede: false })
     .then((r) => {
       liberarLeitura(ARQUIVO_DESCOBERTA);
+      if (agent) agent.registrarDescobertas(r).catch(() => {});
       const reais = r.impressoras.filter((i) => !i.virtual);
       logger.info(`Impressoras encontradas neste computador: ${reais.length}`);
       for (const i of reais) {
@@ -348,8 +369,14 @@ function acoesApi() {
 
     async procurar({ rede }) {
       try {
-        const r = await procurarImpressoras({ rede });
+        // Junto com a busca no Windows, relê do WMS quais estão cadastradas e
+        // ativas, para a tela não mostrar uma impressora já desativada.
+        const [r] = await Promise.all([
+          procurarImpressoras({ rede }),
+          agent && agent.isRunning ? agent.recarregarConfiguracao({ forcar: true }).catch(() => {}) : null,
+        ]);
         liberarLeitura(ARQUIVO_DESCOBERTA);
+        if (agent) agent.registrarDescobertas(r).catch(() => {});
         logger.info(`Busca de impressoras pelo aplicativo: ${r.impressoras.length} encontrada(s)${rede ? ', com busca na rede' : ''}`);
         return { ok: true, ...r };
       } catch (err) {
@@ -367,6 +394,13 @@ function acoesApi() {
         return { ok: false, status: 409, codigo: 'AGENTE_PARADO', mensagem: 'O agente não está conectado ao WMS.' };
       }
       return agent.imprimirTeste(impressoraId);
+    },
+
+    async cadastrarImpressora(dados) {
+      if (!agent || !agent.isRunning) {
+        return { ok: false, status: 409, codigo: 'AGENTE_PARADO', mensagem: 'O agente não está conectado ao WMS. Espere conectar e tente de novo.' };
+      }
+      return agent.cadastrarImpressora(dados);
     },
 
     async recarregar() {
@@ -426,6 +460,7 @@ async function ativarPeloTerminal() {
 async function executarTrocaDeChave() {
   if (!FLAG_KEY) {
     const saida = { ok: false, codigo: 'FORMATO_INVALIDO', mensagem: mensagemAtivacao('FORMATO_INVALIDO') };
+    gravarResultado(saida);
     FLAG_JSON ? imprimirJson(saida) : console.error(`\n  ${saida.mensagem}\n`);
     return 1;
   }
@@ -433,6 +468,7 @@ async function executarTrocaDeChave() {
   const r = await ativarAgent(FLAG_KEY);
   if (!r.success) {
     const saida = { ok: false, codigo: r.code, mensagem: mensagemAtivacao(r.code, r.error) };
+    gravarResultado(saida);
     FLAG_JSON ? imprimirJson(saida) : console.error(`\n  ${saida.mensagem}\n`);
     return 1;
   }
@@ -444,6 +480,7 @@ async function executarTrocaDeChave() {
     agente: { id: r.agent?.id, nome: r.agent?.nome, impressorasCadastradas: r.agent?.impressoras?.length || 0 },
     servicoRecarregado: servicoAvisado,
   };
+  gravarResultado(saida);
   FLAG_JSON ? imprimirJson(saida) : console.log(`\n  Chave trocada. Agente: ${saida.agente.nome || saida.agente.id}.${servicoAvisado ? ' O serviço já está usando a nova chave.' : ' Reinicie o serviço para usar a nova chave.'}\n`);
   return 0;
 }
@@ -673,6 +710,7 @@ function exibirAjuda() {
     --key=UUID                Ativa com a chave informada e inicia
     --activate, -a            Força nova ativação no terminal
     --trocar-chave --key=UUID Troca a chave e avisa o serviço (administrador)
+      [--resultado=ARQUIVO]   grava a resposta em JSON nesse arquivo
     --descobrir [--rede]      Lista as impressoras deste computador
     --imprimir-teste --impressora=NOME [--linguagem=ZPL|EPL|TSPL]
                               Imprime a etiqueta de teste sem passar pelo WMS

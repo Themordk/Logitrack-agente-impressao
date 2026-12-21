@@ -52,12 +52,19 @@ const SPACING = {
 // API PÚBLICA
 // ============================================================
 
+let assinaturaTemplates = null;
+
 function atualizarCacheTemplates(templates) {
   templatesCache = {};
   for (const t of templates) {
     templatesCache[t.id] = t;
   }
-  logger.info(`Cache de templates atualizado: ${templates.length} templates`);
+  // A lista é relida a cada minuto: só registra quando muda.
+  const assinatura = templates.map((t) => `${t.id}:${t.updated_at || ''}`).sort().join('|');
+  if (assinatura !== assinaturaTemplates) {
+    assinaturaTemplates = assinatura;
+    logger.info(`Cache de templates atualizado: ${templates.length} templates`);
+  }
 }
 
 async function renderizarTemplate(templateId, dados, linguagem = 'ZPL') {

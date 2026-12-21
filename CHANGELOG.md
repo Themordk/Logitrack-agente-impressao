@@ -1,5 +1,24 @@
 # CORE LogiTrack - Agente de impressão — Changelog
 
+## 1.2.1 — 2026-12-21 (volume: ondas grandes)
+
+### Mudanças
+- **Leva inteira de uma vez por impressora:** impressora local/USB recebe a leva
+  num único PowerShell, que prepara o acesso ao spooler uma vez e envia cada
+  etiqueta como um documento. Antes era um PowerShell por etiqueta (cerca de
+  0,85 s cada na produção).
+- **Uma busca por vez:** pedido do polling ou do Realtime no meio de um ciclo só
+  marca "buscar de novo"; fila cheia busca de novo na hora. A leva de uma
+  impressora sai na ordem em que o WMS entregou; impressoras diferentes andam
+  em paralelo, e uma travada não segura as outras.
+- **Aviso ao WMS a cada etiqueta:** o resultado vai assim que a etiqueta sai (os
+  que chegam enquanto um aviso está em andamento vão juntos no seguinte), não no
+  fim do lote. Uma queda no meio da leva não reimprime o que já saiu.
+- Busca padrão de 30 trabalhos por vez (antes 10). Arquivos temporários com nome
+  único (impressoras em paralelo).
+- `--imprimir-teste --lote=N [--um-a-um]` mede o tempo de uma leva; o CI compara
+  os dois jeitos no spooler do Windows a cada compilação.
+
 ## 1.2.0 — 2026-12-21 (instalador para Windows, aplicativo e serviço)
 
 ### Novidades

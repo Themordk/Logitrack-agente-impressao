@@ -17,7 +17,7 @@
  *   Comandos (executam e saem):
  *     --status [--json]                 situação da configuração
  *     --descobrir [--rede] [--json]     lista as impressoras deste computador
- *     --imprimir-teste --impressora=NOME [--linguagem=EPL] [--json]
+ *     --imprimir-teste --impressora=NOME [--linguagem=EPL] [--lote=N [--um-a-um]] [--json]
  *     --migrar [--de=PASTA] [--json]    importa a configuração antiga
  *     --trocar-chave --key=UUID [--json] [--resultado=ARQUIVO]  ativa com outra chave (administrador)
  *     --reset                           remove a configuração
@@ -545,13 +545,35 @@ async function executarImpressaoTeste() {
   const linguagem = (LINGUAGEM || 'ZPL').toUpperCase();
   if (!['ZPL', 'EPL', 'TSPL'].includes(linguagem)) return responder(false, 'Linguagem deve ser ZPL, EPL ou TSPL.');
 
-  const { enviarParaImpressora } = require('./printer');
+  const { enviarParaImpressora, enviarLoteParaImpressora } = require('./printer');
   const { gerarEtiquetaTeste } = require('./etiqueta-teste');
+  const impressora = { nome: NOME_IMPRESSORA, nome_sistema: NOME_IMPRESSORA, tipo_conexao: 'USB', linguagem };
   const comando = gerarEtiquetaTeste(linguagem, { impressora: NOME_IMPRESSORA, agente: require('os').hostname() });
-  const r = await enviarParaImpressora(
-    { nome: NOME_IMPRESSORA, nome_sistema: NOME_IMPRESSORA, tipo_conexao: 'USB', linguagem },
-    comando
-  );
+
+  // --lote=N: N etiquetas numeradas, mandadas como uma leva (mede o tempo);
+  // com --um-a-um, cada uma abre o spooler sozinha, como na 1.2.0.
+  const lote = Math.min(Math.max(parseInt(valor('--lote=') || '0', 10) || 0, 0), 500);
+  if (lote > 0) {
+    const itens = Array.from({ length: lote }, (_, i) => ({ comando: comando.replace('CORE LogiTrack', `CORE LogiTrack #${String(i + 1).padStart(3, '0')}`) }));
+    const inicio = Date.now();
+    let ok = 0;
+    const falhas = [];
+    if (tem('--um-a-um')) {
+      for (const item of itens) {
+        const r = await enviarParaImpressora(impressora, item.comando);
+        if (r.success) ok++; else falhas.push(r.message);
+      }
+    } else {
+      await enviarLoteParaImpressora(impressora, itens, (_, r) => { if (r.success) ok++; else falhas.push(r.message); });
+    }
+    const ms = Date.now() - inicio;
+    const modo = tem('--um-a-um') ? 'uma a uma' : 'em lote';
+    const resumo = `${ok} de ${lote} etiquetas (${linguagem}) enviadas ${modo} para "${NOME_IMPRESSORA}" em ${(ms / 1000).toFixed(2)} s (${Math.round(ms / lote)} ms por etiqueta).`;
+    if (FLAG_JSON) { imprimirJson({ ok: ok === lote, mensagem: resumo, ms, quantidade: lote, enviadas: ok, falhas: falhas.slice(0, 3) }); return ok === lote ? 0 : 1; }
+    return responder(ok === lote, ok === lote ? resumo : `${resumo} Primeira falha: ${falhas[0]}`);
+  }
+
+  const r = await enviarParaImpressora(impressora, comando);
   return responder(r.success, r.success ? `Etiqueta de teste (${linguagem}) enviada para "${NOME_IMPRESSORA}".` : r.message);
 }
 
@@ -712,7 +734,7 @@ function exibirAjuda() {
     --trocar-chave --key=UUID Troca a chave e avisa o serviço (administrador)
       [--resultado=ARQUIVO]   grava a resposta em JSON nesse arquivo
     --descobrir [--rede]      Lista as impressoras deste computador
-    --imprimir-teste --impressora=NOME [--linguagem=ZPL|EPL|TSPL]
+    --imprimir-teste --impressora=NOME [--linguagem=ZPL|EPL|TSPL] [--lote=N [--um-a-um]]
                               Imprime a etiqueta de teste sem passar pelo WMS
     --migrar [--de=PASTA]     Importa a configuração da versão 1.0.0/1.1.0
     --status, -s              Mostra a situação da configuração

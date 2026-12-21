@@ -1,6 +1,6 @@
 [package]
 name = "core-logitrack-agente"
-version = "1.2.0"
+version = "1.2.1"
 description = "CORE LogiTrack - Agente de impressão: janela, ícone na bandeja e ponte com o serviço"
 authors = ["CORE LogiTrack"]
 edition = "2021"

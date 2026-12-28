@@ -71,10 +71,11 @@ fn falhar(msg: &str) -> i32 {
 }
 
 fn dpapi(cifrar: bool) -> i32 {
-    let mut entrada = String::new();
-    if let Err(e) = io::stdin().read_to_string(&mut entrada) {
+    let mut bruto = Vec::new();
+    if let Err(e) = io::stdin().read_to_end(&mut bruto) {
         return falhar(&format!("não foi possível ler a entrada: {e}"));
     }
+    let entrada = texto_entrada(&bruto);
     let dados = match b64::decodificar(entrada.trim()) {
         Some(d) => d,
         None => return falhar("entrada não é base64"),
@@ -94,6 +95,18 @@ fn dpapi(cifrar: bool) -> i32 {
         }
         Err(e) => falhar(&e),
     }
+}
+
+/// Texto da entrada padrão, aceitando o que cada chamador manda: UTF-8 com ou
+/// sem BOM (o .NET Framework põe BOM) ou UTF-16LE.
+fn texto_entrada(bruto: &[u8]) -> String {
+    if bruto.starts_with(&[0xFF, 0xFE]) || (bruto.len() >= 2 && bruto[1] == 0) {
+        let inicio = if bruto.starts_with(&[0xFF, 0xFE]) { 2 } else { 0 };
+        let unidades: Vec<u16> = bruto[inicio..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&unidades);
+    }
+    let sem_bom = bruto.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bruto);
+    String::from_utf8_lossy(sem_bom).into_owned()
 }
 
 fn imprimir(args: &[OsString]) -> i32 {
@@ -170,4 +183,18 @@ fn elevar(args: &[OsString]) -> i32 {
     };
     println!("{linha}");
     if linha.starts_with("SAIDA:") { 0 } else { 1 }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::texto_entrada;
+
+    #[test]
+    fn entrada_com_bom_ou_utf16() {
+        assert_eq!(texto_entrada(b"Zm9v\r\n"), "Zm9v\r\n");
+        assert_eq!(texto_entrada(b"\xEF\xBB\xBFZm9v"), "Zm9v");
+        assert_eq!(texto_entrada(b"\xFF\xFEZ\x00m\x009\x00v\x00"), "Zm9v");
+        assert_eq!(texto_entrada(b"Z\x00m\x00"), "Zm");
+        assert_eq!(texto_entrada(b""), "");
+    }
 }

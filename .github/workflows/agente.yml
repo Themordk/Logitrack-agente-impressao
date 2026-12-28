@@ -151,6 +151,7 @@ jobs:
           $r = (.\dist\LogiTrackPrintAgent.exe --testar-cifra --json | Out-String) | ConvertFrom-Json
           Write-Host $r.mensagem
           if ($r.ok -or $r.mensagem -notmatch 'PowerShell não existe') { throw "deveria falhar explicando: $($r | ConvertTo-Json -Compress)" }
+          exit 0
 
       - name: Registrar o sha256
         shell: pwsh

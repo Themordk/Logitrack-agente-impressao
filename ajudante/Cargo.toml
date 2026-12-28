@@ -1,0 +1,22 @@
+[package]
+name = "lt-ajudante"
+version = "1.2.2"
+description = "CORE LogiTrack - Agente de impressão: chamadas ao Windows sem PowerShell (cifra DPAPI, impressão RAW, lista de impressoras, elevação)"
+authors = ["CORE LogiTrack"]
+edition = "2021"
+rust-version = "1.77"
+
+# Sem dependências: só a biblioteca padrão e as DLLs do próprio Windows
+# (crypt32, winspool, advapi32, shell32, kernel32), presentes até nas
+# versões "Lite" que removem o PowerShell.
+
+[[bin]]
+name = "lt-ajudante"
+path = "src/main.rs"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

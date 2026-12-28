@@ -18,6 +18,7 @@ const os = require('os');
 const logger = require('./logger');
 const POWERSHELL_EXE = require('./powershell-path');
 const powershell = require('./powershell');
+const ajudante = require('./ajudante');
 const { SCRIPT_RAW, SCRIPT_RAW_LOTE } = require('./raw-print-script');
 const crypto = require('crypto');
 
@@ -290,25 +291,67 @@ function enviarViaRawPrint(printerName, comando) {
     // RAW print pela API do spooler (winspool.drv).
     // Usado para impressoras locais (USB/nome amigável) e como
     // fallback para UNC quando a gravação direta falha.
-    // O script vai em memória (-EncodedCommand): dentro do .exe um
-    // arquivo .ps1 fica num disco virtual que o PowerShell não abre.
+    // 1.2.2: primeiro pelo lt-ajudante.exe (sem PowerShell); o
+    // PowerShell fica de reserva. O script vai em memória
+    // (-EncodedCommand): dentro do .exe um arquivo .ps1 fica num disco
+    // virtual que o PowerShell não abre.
     // ────────────────────────────────────────────────────────
-    const r = await powershell.executar(SCRIPT_RAW, {
-      env: { LT_IMPRESSORA: printerName, LT_ARQUIVO: tmpFile, LT_DOCUMENTO: 'LogiTrack_Label' },
-      timeout: CMD_TIMEOUT,
-    });
+    let linha = null;
+    let falhaAjudante = null;
+    if (ajudante.disponivel()) {
+      const lista = `${tmpFile}.lista`;
+      try {
+        fs.writeFileSync(lista, tmpFile, { encoding: 'utf8' });
+        const r = await ajudante.transmitir(argsImprimir(printerName, lista), {
+          timeout: CMD_TIMEOUT,
+          aoLinha: (l) => {
+            const m = /^(OK|ERRO):0:(.*)$/.exec(l);
+            if (m) linha = `${m[1]}:${m[2]}`;
+          },
+        });
+        if (!linha) falhaAjudante = r.erro || r.stderr || 'sem resposta';
+        if (!linha && r.tempoEsgotado) linha = 'ERRO:o Windows não confirmou a etiqueta a tempo';
+      } finally {
+        limparTmp(lista);
+      }
+      if (!linha) logger.warn(`${ajudante.NOME} não imprimiu em "${printerName}" (${falhaAjudante}) — tentando pelo PowerShell`);
+    }
+
+    let detalhe = null;
+    if (!linha) {
+      const r = await powershell.executar(SCRIPT_RAW, {
+        env: { LT_IMPRESSORA: printerName, LT_ARQUIVO: tmpFile, LT_DOCUMENTO: 'LogiTrack_Label' },
+        timeout: CMD_TIMEOUT,
+      });
+      linha = (r.stdout.split(/\r?\n/).filter(Boolean).pop() || '').trim();
+      if (!linha.startsWith('OK:') && !linha.startsWith('ERRO:')) {
+        detalhe = r.codigoErro === 'ENOENT'
+          ? semPowerShell(falhaAjudante)
+          : (r.erro || r.stderr || linha || 'erro desconhecido');
+      }
+    }
     limparTmp(tmpFile);
 
-    const linha = (r.stdout.split(/\r?\n/).filter(Boolean).pop() || '').trim();
     if (linha.startsWith('OK:')) {
       logger.info(`✅ ${linha.slice(3)} bytes enviados → "${printerName}"`);
       resolve({ success: true, message: `Impresso RAW em "${printerName}": ${linha.slice(3)} bytes` });
     } else {
-      const motivo = linha.startsWith('ERRO:') ? linha.slice(5) : (r.erro || r.stderr || linha || 'erro desconhecido');
+      const motivo = linha.startsWith('ERRO:') ? linha.slice(5) : detalhe;
       logger.error(`❌ Impressão RAW falhou em "${printerName}": ${motivo}`);
       resolve({ success: false, message: `Erro RAW print "${printerName}": ${motivo}` });
     }
   });
+}
+
+function argsImprimir(nomeSistema, lista) {
+  return ['imprimir', '--impressora', nomeSistema, '--lista', lista, '--documento', 'LogiTrack_Label'];
+}
+
+/** Motivo quando nem o ajudante nem o PowerShell puderam imprimir. */
+function semPowerShell(falhaAjudante) {
+  return falhaAjudante
+    ? `o ${ajudante.NOME} falhou (${falhaAjudante}) e o PowerShell não existe neste Windows`
+    : `o PowerShell não existe neste Windows e o ${ajudante.NOME} não foi encontrado; reinstale o agente 1.2.2 ou mais novo`;
 }
 
 // ============================================================
@@ -321,6 +364,9 @@ function enviarViaRawPrint(printerName, comando) {
  */
 async function verificarTodasImpressoras(impressoras) {
   const resultados = [];
+  // 1.2.2: uma leitura só das impressoras do Windows pelo lt-ajudante.exe
+  // (sem PowerShell) serve para todas as verificações do ciclo.
+  const nomesWindows = await nomesImpressorasWindows();
 
   for (const imp of impressoras) {
     if ((imp.nome_sistema && !nomeSeguro(imp.nome_sistema)) || (imp.endereco_ip && !nomeSeguro(imp.endereco_ip))) {
@@ -346,14 +392,14 @@ async function verificarTodasImpressoras(impressoras) {
         : null;
 
     if (uncToCheck) {
-      const check = await verificarImpressoraCompartilhada(uncToCheck);
+      const check = await verificarImpressoraCompartilhada(uncToCheck, nomesWindows);
       resultados.push({ impressora_id: imp.id, status: check.online ? 'ONLINE' : 'OFFLINE' });
       continue;
     }
 
     // Caso 3: USB local → verificar no spooler
     if (nomeSistema) {
-      const exists = await verificarImpressoraLocal(nomeSistema);
+      const exists = await verificarImpressoraLocal(nomeSistema, nomesWindows);
       resultados.push({ impressora_id: imp.id, status: exists ? 'ONLINE' : 'OFFLINE' });
       continue;
     }
@@ -395,13 +441,18 @@ function verificarImpressoraRede(ip, porta = 9100) {
  * 2. Test-Path no caminho UNC (verifica se o compartilhamento existe)
  * 3. Ping no IP do servidor (verifica se a máquina está ligada)
  */
-async function verificarImpressoraCompartilhada(uncPath) {
+async function verificarImpressoraCompartilhada(uncPath, nomesWindows) {
   if (os.platform() !== 'win32') {
     return { online: false, reason: 'Verificação SMB disponível apenas no Windows' };
   }
 
-  // Tentativa 1: Get-Printer (se a impressora foi adicionada ao Windows)
-  try {
+  // Tentativa 1: a impressora está instalada neste Windows
+  if (nomesWindows) {
+    if (nomesWindows.has(uncPath.toUpperCase())) {
+      logger.debug(`✅ Impressora ${uncPath} encontrada no Windows`);
+      return { online: true };
+    }
+  } else try {
     const r1 = await execFilePromise(POWERSHELL_EXE, [
       '-NoProfile', '-Command',
       "if (Get-Printer -Name $env:LT_PRINTER -ErrorAction SilentlyContinue) { 'OK' } else { 'NOTFOUND' }",
@@ -440,9 +491,11 @@ async function verificarImpressoraCompartilhada(uncPath) {
 /**
  * Verifica impressora local instalada no Windows/Linux.
  */
-function verificarImpressoraLocal(nomeSistema) {
+function verificarImpressoraLocal(nomeSistema, nomesWindows) {
   return new Promise(async (resolve) => {
-    if (os.platform() === 'win32') {
+    if (os.platform() === 'win32' && nomesWindows) {
+      resolve(nomesWindows.has(nomeSistema.toUpperCase()));
+    } else if (os.platform() === 'win32') {
       const r = await execFilePromise(POWERSHELL_EXE, [
         '-NoProfile', '-Command',
         'Get-Printer -Name $env:LT_PRINTER -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name',
@@ -454,6 +507,27 @@ function verificarImpressoraLocal(nomeSistema) {
       resolve(r.success && (r.stdout || '').trim().length > 0);
     }
   });
+}
+
+/**
+ * Nomes (em maiúsculas) das impressoras instaladas no Windows, pelo
+ * lt-ajudante.exe. null quando ele não está disponível ou falhou: aí as
+ * verificações usam o PowerShell, como antes.
+ */
+async function nomesImpressorasWindows() {
+  if (os.platform() !== 'win32' || !ajudante.disponivel()) return null;
+  const r = await ajudante.executar(['listar-impressoras'], { timeout: 15000 });
+  if (!r.ok) {
+    logger.warn(`${ajudante.NOME} não listou as impressoras: ${r.erro}`);
+    return null;
+  }
+  try {
+    const lista = JSON.parse(Buffer.from(r.stdout, 'base64').toString('utf8'));
+    return new Set((Array.isArray(lista) ? lista : [lista]).map((p) => String(p.nome || '').toUpperCase()));
+  } catch (err) {
+    logger.warn(`${ajudante.NOME} devolveu uma lista ilegível: ${err.message}`);
+    return null;
+  }
 }
 
 // ============================================================
@@ -496,7 +570,7 @@ function execFilePromise(file, args, timeout = CMD_TIMEOUT, extraEnv) {
 // LOTE: várias etiquetas para a mesma impressora (1.2.1)
 // ============================================================
 
-/** Tempo máximo do PowerShell de um lote: base + um tanto por etiqueta. */
+/** Tempo máximo de um lote (ajudante ou PowerShell): base + um tanto por etiqueta. */
 function tempoLote(qtd) {
   return CMD_TIMEOUT + qtd * 3000;
 }
@@ -564,20 +638,41 @@ async function enviarLoteParaImpressora(impressora, itens, aoConcluir) {
     const bytes = itens.reduce((s, it) => s + it.comando.length * (it.copias || 1), 0);
     logger.info(`📤 Lote de ${itens.length} etiqueta(s) para "${impressora.nome}" (${bytes} bytes) pelo spooler`);
     let falhaGeral = null;
-    const r = await powershell.transmitir(SCRIPT_RAW_LOTE, {
-      env: { LT_IMPRESSORA: nomeSistema, LT_LISTA: lista, LT_DOCUMENTO: 'LogiTrack_Label' },
-      timeout: tempoLote(itens.length),
-      aoLinha: (linha) => {
-        const m = /^(OK|ERRO):(\d+):(.*)$/.exec(linha);
-        if (m) {
-          const i = Number(m[2]);
-          if (m[1] === 'OK') responder(i, { success: true, message: `Impresso RAW em "${nomeSistema}": ${m[3]} bytes` });
-          else responder(i, { success: false, message: `Erro RAW print "${nomeSistema}": ${m[3]}` });
-        } else if (linha.startsWith('FALHA:')) {
-          falhaGeral = linha.slice(6);
-        }
-      },
-    });
+    let confirmadas = 0;
+    const aoLinha = (linha) => {
+      const m = /^(OK|ERRO):(\d+):(.*)$/.exec(linha);
+      if (m) {
+        const i = Number(m[2]);
+        confirmadas++;
+        if (m[1] === 'OK') responder(i, { success: true, message: `Impresso RAW em "${nomeSistema}": ${m[3]} bytes` });
+        else responder(i, { success: false, message: `Erro RAW print "${nomeSistema}": ${m[3]}` });
+      } else if (linha.startsWith('FALHA:')) {
+        falhaGeral = linha.slice(6);
+      }
+    };
+
+    // 1.2.2: primeiro pelo lt-ajudante.exe. Só cai para o PowerShell se o
+    // ajudante não chegou a responder nenhuma etiqueta (não abriu, falhou ao
+    // ler a lista): nunca reenvia o que ele já pode ter mandado ao spooler.
+    let r = null;
+    let falhaAjudante = null;
+    if (ajudante.disponivel()) {
+      r = await ajudante.transmitir(argsImprimir(nomeSistema, lista), { timeout: tempoLote(itens.length), aoLinha });
+      if (!r.ok && confirmadas === 0 && !r.tempoEsgotado) {
+        falhaAjudante = falhaGeral || r.erro || r.stderr || 'sem resposta';
+        logger.warn(`${ajudante.NOME} não imprimiu a leva em "${nomeSistema}" (${falhaAjudante}) — tentando pelo PowerShell`);
+        falhaGeral = null;
+        r = null;
+      }
+    }
+    if (!r) {
+      r = await powershell.transmitir(SCRIPT_RAW_LOTE, {
+        env: { LT_IMPRESSORA: nomeSistema, LT_LISTA: lista, LT_DOCUMENTO: 'LogiTrack_Label' },
+        timeout: tempoLote(itens.length),
+        aoLinha,
+      });
+      if (r.codigoErro === 'ENOENT') r = { ...r, erro: semPowerShell(falhaAjudante) };
+    }
 
     const motivo = falhaGeral
       || (r.tempoEsgotado ? 'o Windows não confirmou a etiqueta a tempo' : null)

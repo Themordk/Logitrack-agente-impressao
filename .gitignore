@@ -9,3 +9,4 @@ config.encrypted.*
 config.json
 api-token
 *.log
+ajudante/target/

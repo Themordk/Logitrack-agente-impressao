@@ -9,8 +9,9 @@
  * Desde a 1.2.0:
  * - o arquivo fica na pasta de dados (ProgramData), não ao lado do .exe;
  * - as credenciais nunca passam por arquivo temporário em texto puro:
- *   vão ao PowerShell por variável de ambiente, em base64, e voltam pela
- *   saída padrão;
+ *   vão ao lt-ajudante.exe pela entrada padrão (ou, na reserva, ao
+ *   PowerShell por variável de ambiente), em base64, e voltam pela saída
+ *   padrão;
  * - a gravação é atômica (arquivo temporário + rename) para não deixar
  *   configuração pela metade se o computador desligar no meio.
  */
@@ -18,7 +19,8 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { executarSync } = require('./powershell');
+const powershell = require('./powershell');
+const ajudante = require('./ajudante');
 const { ARQUIVO_CONFIG, garantirPastas } = require('./paths');
 
 // ============================================================
@@ -41,9 +43,48 @@ $dados = [System.Security.Cryptography.ProtectedData]::Unprotect($cifrado, $null
 [Console]::Out.Write([Convert]::ToBase64String($dados))
 `;
 
+const TEMPO_DPAPI = 30000;
+let ultimoCaminho = null; // por onde passou a última cifra (diagnóstico)
+
+/**
+ * Chama o DPAPI: primeiro pelo lt-ajudante.exe (1.2.2, sem PowerShell);
+ * se ele faltar ou falhar, pelo PowerShell, com uma segunda tentativa
+ * quando o PowerShell existe mas falhou (máquina lenta no primeiro uso).
+ * O erro final diz o que deu errado em cada caminho.
+ */
+function chamarDpapi(acao, entradaBase64) {
+  const falhas = [];
+  if (ajudante.disponivel()) {
+    try {
+      const r = ajudante.executarSync([acao], { entrada: entradaBase64, timeout: TEMPO_DPAPI });
+      ultimoCaminho = ajudante.NOME;
+      return r;
+    } catch (err) {
+      falhas.push(`${ajudante.NOME}: ${err.message}`);
+    }
+  } else if (os.platform() === 'win32') {
+    falhas.push(`${ajudante.NOME} não encontrado`);
+  }
+
+  const script = acao === 'dpapi-cifrar' ? SCRIPT_CIFRAR : SCRIPT_DECIFRAR;
+  let ultimo;
+  for (let tentativa = 0; tentativa < 2; tentativa++) {
+    try {
+      const r = powershell.executarSync(script, { env: { LT_DADOS: entradaBase64 }, timeout: TEMPO_DPAPI });
+      ultimoCaminho = 'PowerShell';
+      return r;
+    } catch (err) {
+      ultimo = err;
+      if (err.code === 'ENOENT') break;
+    }
+  }
+  falhas.push(`PowerShell: ${powershell.descreverFalha(ultimo, TEMPO_DPAPI)}`);
+  throw new Error(falhas.join('; '));
+}
+
 function cifrarDpapi(texto) {
   const entrada = Buffer.from(texto, 'utf8').toString('base64');
-  const saida = executarSync(SCRIPT_CIFRAR, { env: { LT_DADOS: entrada } });
+  const saida = chamarDpapi('dpapi-cifrar', entrada);
   if (!/^[A-Za-z0-9+/=]+$/.test(saida)) {
     throw new Error('Resposta inesperada do DPAPI ao cifrar');
   }
@@ -51,7 +92,7 @@ function cifrarDpapi(texto) {
 }
 
 function decifrarDpapi(base64Cifrado) {
-  const saida = executarSync(SCRIPT_DECIFRAR, { env: { LT_DADOS: base64Cifrado.trim() } });
+  const saida = chamarDpapi('dpapi-decifrar', base64Cifrado.trim());
   return Buffer.from(saida, 'base64').toString('utf8');
 }
 
@@ -113,7 +154,7 @@ function salvarConfig(configData) {
       gravarAtomico(ARQUIVO_CONFIG, cifrarDpapi(json));
       return { success: true, path: ARQUIVO_CONFIG, method: 'DPAPI' };
     } catch (err) {
-      return { success: false, path: ARQUIVO_CONFIG, method: 'DPAPI', error: err.message };
+      return { success: false, path: ARQUIVO_CONFIG, method: 'DPAPI', error: `Não foi possível cifrar a configuração (${err.message})` };
     }
   }
 
@@ -168,6 +209,24 @@ function removerConfig() {
   return false;
 }
 
+/**
+ * Diagnóstico (--testar-cifra): cifra e decifra um texto de teste como a
+ * ativação faria, sem tocar na configuração gravada.
+ * @returns {{ ok: boolean, caminho?: string, mensagem?: string }}
+ */
+function testarCifra() {
+  if (os.platform() !== 'win32') return { ok: true, caminho: 'file-permissions' };
+  const texto = `teste-${Date.now()}-ção`;
+  try {
+    const cifrado = cifrarDpapi(texto);
+    const caminhoCifra = ultimoCaminho;
+    if (decifrarDpapi(cifrado) !== texto) return { ok: false, mensagem: 'o texto decifrado não bate com o original' };
+    return { ok: true, caminho: caminhoCifra };
+  } catch (err) {
+    return { ok: false, mensagem: err.message };
+  }
+}
+
 function getConfigPath() {
   return ARQUIVO_CONFIG;
 }
@@ -179,6 +238,7 @@ module.exports = {
   existeConfig,
   removerConfig,
   getConfigPath,
+  testarCifra,
   // exportados para testes
   _ofuscar: ofuscar,
   _desofuscar: desofuscar,

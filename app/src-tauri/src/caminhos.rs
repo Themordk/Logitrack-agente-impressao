@@ -40,11 +40,21 @@ pub fn pasta_logs_reserva() -> Option<PathBuf> {
 
 /// Executável do serviço, que o instalador coloca em <instalação>\servico.
 pub fn exe_servico() -> PathBuf {
+    pasta_servico().join("LogiTrackPrintAgent.exe")
+}
+
+/// lt-ajudante.exe (1.2.2): cifra, impressão e permissão de administrador
+/// sem PowerShell. Fica ao lado do serviço.
+pub fn exe_ajudante() -> PathBuf {
+    pasta_servico().join("lt-ajudante.exe")
+}
+
+fn pasta_servico() -> PathBuf {
     let pasta = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_default();
-    pasta.join("servico").join("LogiTrackPrintAgent.exe")
+    pasta.join("servico")
 }
 
 pub fn porta_api() -> u16 {

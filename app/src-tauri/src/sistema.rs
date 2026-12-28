@@ -1,6 +1,8 @@
-//! Programas do Windows chamados pelo aplicativo: sc.exe, explorer e
-//! PowerShell para pedir permissão de administrador. Nenhum valor externo
-//! entra no texto do script: vai por variável de ambiente.
+//! Programas do Windows chamados pelo aplicativo: sc.exe, explorer e o
+//! pedido de permissão de administrador. Desde a 1.2.2 o pedido vai pelo
+//! lt-ajudante.exe (sem PowerShell, que falta em Windows "Lite"); o
+//! PowerShell fica de reserva. Nenhum valor externo entra no texto do
+//! script: vai por variável de ambiente.
 
 use std::process::{Command, Output};
 
@@ -78,8 +80,26 @@ try {
 /// Executa um programa pedindo permissão de administrador (UAC) e espera
 /// terminar. `argumentos` já vem montado e conferido por quem chama.
 pub fn executar_elevado(exe: &str, argumentos: &str) -> Elevado {
+    let ajudante = crate::caminhos::exe_ajudante();
+    if ajudante.exists() {
+        let mut c = comando(&ajudante.to_string_lossy());
+        c.args(["elevar", "--exe", exe, "--args", argumentos]);
+        if let Ok(saida) = c.output() {
+            match interpretar_elevado(&String::from_utf8_lossy(&saida.stdout)) {
+                Elevado::Erro(_) => {} // tenta pelo PowerShell
+                r => return r,
+            }
+        }
+    }
+    executar_elevado_powershell(exe, argumentos)
+}
+
+fn executar_elevado_powershell(exe: &str, argumentos: &str) -> Elevado {
     match powershell(SCRIPT_ELEVAR, &[("LT_EXE", exe), ("LT_ARGS", argumentos)]) {
         Ok(saida) => interpretar_elevado(&String::from_utf8_lossy(&saida.stdout)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Elevado::Erro("o Windows não tem PowerShell e o lt-ajudante.exe não está na pasta do agente; reinstale o agente".into())
+        }
         Err(e) => Elevado::Erro(e.to_string()),
     }
 }

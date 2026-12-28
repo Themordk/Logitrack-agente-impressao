@@ -36,7 +36,7 @@ Instalar 'Instalação limpa'
 
 $app = Join-Path $pasta 'CORE-LogiTrack-Agente.exe'
 $exeServico = Join-Path $pasta 'servico\LogiTrackPrintAgent.exe'
-foreach ($f in @($app, $exeServico, (Join-Path $pasta 'servico\nssm.exe'), (Join-Path $pasta 'uninstall.exe'))) {
+foreach ($f in @($app, $exeServico, (Join-Path $pasta 'servico\nssm.exe'), (Join-Path $pasta 'servico\lt-ajudante.exe'), (Join-Path $pasta 'uninstall.exe'))) {
   if (-not (Test-Path $f)) { throw "arquivo não instalado: $f" }
 }
 

@@ -21,7 +21,8 @@ const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const { execFile } = require('child_process');
-const { executar } = require('./powershell');
+const { executar, descreverFalha } = require('./powershell');
+const ajudante = require('./ajudante');
 const { nomeSeguro } = require('./printer');
 const { ARQUIVO_DESCOBERTA, garantirPastas } = require('./paths');
 
@@ -117,10 +118,30 @@ function decodificarSaida(base64) {
   return Array.isArray(dados) ? dados : [dados];
 }
 
+/**
+ * Impressoras instaladas no Windows. 1.2.2: pelo lt-ajudante.exe (mesma
+ * lista e mesmos campos do Get-Printer, sem PowerShell); o PowerShell fica
+ * de reserva.
+ */
 async function listarWindows() {
+  let falhaAjudante = null;
+  if (ajudante.disponivel()) {
+    const r = await ajudante.executar(['listar-impressoras'], { timeout: 30000 });
+    if (r.ok) {
+      try {
+        return decodificarSaida(r.stdout);
+      } catch (err) {
+        falhaAjudante = `resposta ilegível (${err.message})`;
+      }
+    } else {
+      falhaAjudante = r.erro;
+    }
+  }
   const r = await executar(SCRIPT_WINDOWS, { timeout: 30000 });
   if (!r.ok) {
-    throw new Error(`Get-Printer falhou: ${r.erro || r.stderr}`);
+    const ps = r.codigoErro === 'ENOENT' ? 'o PowerShell não existe neste Windows' : descreverFalha(r, 30000);
+    const aj = falhaAjudante ? `${ajudante.NOME}: ${falhaAjudante}` : `${ajudante.NOME} não encontrado`;
+    throw new Error(`Não foi possível ler as impressoras do Windows (${aj}; ${ps})`);
   }
   return decodificarSaida(r.stdout);
 }

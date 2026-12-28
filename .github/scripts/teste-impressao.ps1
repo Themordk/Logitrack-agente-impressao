@@ -3,7 +3,7 @@
 # confere se os bytes da etiqueta chegaram inteiros.
 # Pega erros que só existem dentro do .exe (ex.: arquivo .ps1 no disco
 # virtual do pkg, que o powershell.exe não consegue abrir).
-param([Parameter(Mandatory = $true)][string]$Exe)
+param([Parameter(Mandatory = $true)][string]$Exe, [string]$Rotulo = '')
 $ErrorActionPreference = 'Stop'
 
 $saida = Join-Path $env:RUNNER_TEMP ("etiqueta-" + [guid]::NewGuid().ToString('N') + '.prn')
@@ -87,9 +87,11 @@ function Testar-Leva([string]$Modo) {
 
 $msUmAUm = Testar-Leva 'um-a-um'
 $msLote = Testar-Leva 'lote'
-$linha = "| 40 etiquetas EPL | uma a uma (1.2.0): $([math]::Round($msUmAUm / 1000, 2)) s | em lote (1.2.1): $([math]::Round($msLote / 1000, 2)) s | $([math]::Round($msUmAUm / [math]::Max($msLote, 1), 1))x |"
+$linha = "| 40 etiquetas EPL $Rotulo | uma a uma: $([math]::Round($msUmAUm / 1000, 2)) s | em lote: $([math]::Round($msLote / 1000, 2)) s | $([math]::Round($msUmAUm / [math]::Max($msLote, 1), 1))x |"
 Write-Host $linha
 if ($env:GITHUB_STEP_SUMMARY) {
   "### Tempo de uma leva no spooler do Windows`n`n| Leva | Antes | Depois | Ganho |`n| --- | --- | --- | --- |`n$linha`n" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
 }
-if ($msLote -ge $msUmAUm) { throw "o lote ($msLote ms) não ficou mais rápido que uma a uma ($msUmAUm ms)" }
+# Com o lt-ajudante.exe (1.2.2) a etiqueta avulsa também ficou rápida: a
+# comparação só vale quando a avulsa passa pelo PowerShell (segundos).
+if ($msUmAUm -gt 3000 -and $msLote -ge $msUmAUm) { throw "o lote ($msLote ms) não ficou mais rápido que uma a uma ($msUmAUm ms)" }

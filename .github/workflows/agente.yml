@@ -32,9 +32,37 @@ jobs:
       - run: npm ci
       - run: npm test
 
+  # lt-ajudante.exe (1.2.2): cifra, impressão, lista de impressoras e UAC
+  # direto pelo Windows, para máquinas sem PowerShell (Windows "Lite").
+  ajudante:
+    name: lt-ajudante.exe (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ajudante
+      - name: Testes, clippy e compilação
+        working-directory: ajudante
+        run: |
+          cargo test
+          cargo clippy --release -- -D warnings
+          cargo build --release
+      - name: Conferir contra o Windows (DPAPI × PowerShell, impressoras, spooler, UAC)
+        shell: powershell
+        run: ./.github/scripts/teste-ajudante.ps1 -Ajudante ajudante/target/release/lt-ajudante.exe
+      - uses: actions/upload-artifact@v5
+        with:
+          name: lt-ajudante
+          path: ajudante/target/release/lt-ajudante.exe
+          retention-days: 30
+
   windows:
     name: Testes e executável (Windows)
-    needs: testes-linux
+    needs: [testes-linux, ajudante]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -43,16 +71,28 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - uses: actions/download-artifact@v5
+        with:
+          name: lt-ajudante
+          path: ajudante/target/release
 
-      # No Windows os testes usam o DPAPI de verdade
+      # No Windows os testes usam o DPAPI de verdade: pelo ajudante e,
+      # na segunda rodada, só pelo PowerShell (reserva).
       - run: npm test
+      - name: Testes só com o PowerShell (sem ajudante)
+        run: npm test
+        env:
+          LT_SEM_AJUDANTE: '1'
 
       - name: Busca de impressoras (Get-Printer real)
         shell: pwsh
         run: node src/index.js --descobrir --json
 
       - name: Compilar o executável
-        run: npm run build:win
+        shell: pwsh
+        run: |
+          npm run build:win
+          Copy-Item ajudante/target/release/lt-ajudante.exe dist/lt-ajudante.exe
 
       - name: Conferir o executável
         shell: pwsh
@@ -85,7 +125,32 @@ jobs:
 
       - name: Imprimir de verdade com o executável (porta em arquivo)
         shell: pwsh
-        run: ./.github/scripts/teste-impressao.ps1 -Exe ./dist/LogiTrackPrintAgent.exe
+        run: ./.github/scripts/teste-impressao.ps1 -Exe ./dist/LogiTrackPrintAgent.exe -Rotulo '(com lt-ajudante)'
+
+      # Simula o Windows "Lite" do cliente: o caminho do PowerShell não existe.
+      - name: Sem PowerShell (Windows Lite) — cifra, busca e impressão pelo ajudante
+        shell: pwsh
+        env:
+          LT_SEM_POWERSHELL: '1'
+        run: |
+          $env:LT_DATA_DIR = Join-Path $env:RUNNER_TEMP 'lt-sem-ps'
+          $r = (.\dist\LogiTrackPrintAgent.exe --testar-cifra --json | Out-String) | ConvertFrom-Json
+          if (-not $r.ok -or $r.caminho -ne 'lt-ajudante.exe') { throw "cifra sem PowerShell: $($r | ConvertTo-Json -Compress)" }
+          $b = (.\dist\LogiTrackPrintAgent.exe --descobrir --json | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "busca sem PowerShell falhou: $b" }
+          ./.github/scripts/teste-impressao.ps1 -Exe ./dist/LogiTrackPrintAgent.exe -Rotulo '(sem PowerShell)'
+          "Sem PowerShell: cifra por $($r.caminho), busca e impressão ok" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Sem PowerShell e sem ajudante — a mensagem explica o motivo
+        shell: pwsh
+        env:
+          LT_SEM_POWERSHELL: '1'
+          LT_SEM_AJUDANTE: '1'
+        run: |
+          $env:LT_DATA_DIR = Join-Path $env:RUNNER_TEMP 'lt-sem-nada'
+          $r = (.\dist\LogiTrackPrintAgent.exe --testar-cifra --json | Out-String) | ConvertFrom-Json
+          Write-Host $r.mensagem
+          if ($r.ok -or $r.mensagem -notmatch 'PowerShell não existe') { throw "deveria falhar explicando: $($r | ConvertTo-Json -Compress)" }
 
       - name: Registrar o sha256
         shell: pwsh
@@ -100,6 +165,7 @@ jobs:
           path: |
             dist/LogiTrackPrintAgent.exe
             dist/LogiTrackPrintAgent.exe.sha256
+            dist/lt-ajudante.exe
           retention-days: 30
 
   # O .exe também é compilado fora do Windows (no ambiente do Claude).
@@ -158,9 +224,9 @@ jobs:
             Get-Content $saida, "$saida.err" -ErrorAction SilentlyContinue
           }
           if ($status.fase -ne 'aguardando_ativacao') { throw "fase inesperada: $($status.fase)" }
-      - name: Imprimir de verdade com o executável (porta em arquivo)
+      - name: Imprimir de verdade com o executável (porta em arquivo, só PowerShell)
         shell: pwsh
-        run: ./.github/scripts/teste-impressao.ps1 -Exe ./dist/LogiTrackPrintAgent.exe
+        run: ./.github/scripts/teste-impressao.ps1 -Exe ./dist/LogiTrackPrintAgent.exe -Rotulo '(sem ajudante, PowerShell)'
 
   aplicativo-testes:
     name: Aplicativo — telas (Linux)
@@ -182,7 +248,7 @@ jobs:
 
   instalador:
     name: Instalador (Windows)
-    needs: [windows, aplicativo-testes]
+    needs: [windows, aplicativo-testes, ajudante]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -199,11 +265,17 @@ jobs:
           npm ci
           npm run build:win
 
+      - uses: actions/download-artifact@v5
+        with:
+          name: lt-ajudante
+          path: app/src-tauri/recursos
+
       - name: Obter o NSSM e copiar o serviço
         shell: pwsh
         run: |
           ./.github/scripts/obter-nssm.ps1
           Copy-Item dist/LogiTrackPrintAgent.exe app/src-tauri/recursos/LogiTrackPrintAgent.exe
+          if (-not (Test-Path app/src-tauri/recursos/lt-ajudante.exe)) { throw 'lt-ajudante.exe não veio para o instalador' }
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

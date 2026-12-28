@@ -18,6 +18,11 @@ function resolverPowerShell() {
     return 'pwsh';
   }
 
+  // Teste da 1.2.2: simula um Windows sem PowerShell (versões "Lite").
+  if (process.env.LT_SEM_POWERSHELL === '1') {
+    return 'C:\\LT_SEM_POWERSHELL\\powershell.exe';
+  }
+
   const raizes = [process.env.SystemRoot, process.env.windir, 'C:\\Windows', 'D:\\Windows'].filter(Boolean);
 
   for (const raiz of raizes) {

@@ -93,6 +93,7 @@ async function ativarAgent(chaveApi) {
     return {
       success: false,
       error: `Ativação bem-sucedida, mas erro ao salvar configuração: ${saveResult.error}`,
+      detalhe: saveResult.error,
       code: 'SAVE_ERROR',
     };
   }
@@ -230,11 +231,16 @@ const MENSAGENS = {
   CHAVE_EXPIRADA: 'Esta chave venceu. Gere uma nova chave no WMS.',
   AGENT_INATIVO: 'Este agente está desativado no WMS. Peça ao administrador para reativar.',
   NETWORK_ERROR: 'Sem conexão com o WMS. Verifique a internet deste computador.',
-  SAVE_ERROR: 'A chave foi aceita, mas a configuração não pôde ser gravada neste computador. Tente de novo como administrador.',
+  SAVE_ERROR: 'A chave foi aceita, mas este computador não conseguiu gravar a configuração cifrada. Envie esta mensagem ao suporte; a mesma chave pode ser usada de novo.',
 };
 
-function mensagemAtivacao(codigo, padrao) {
-  return MENSAGENS[codigo] || padrao || 'Não foi possível ativar o agente. Tente de novo em instantes.';
+/**
+ * Texto para o usuário. detalhe (opcional) entra no fim quando ajuda o
+ * suporte a saber o que falhou, como na gravação da configuração.
+ */
+function mensagemAtivacao(codigo, padrao, detalhe) {
+  const base = MENSAGENS[codigo] || padrao || 'Não foi possível ativar o agente. Tente de novo em instantes.';
+  return detalhe && codigo === 'SAVE_ERROR' ? `${base} Detalhe: ${detalhe}` : base;
 }
 
 module.exports = {

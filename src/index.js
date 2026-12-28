@@ -18,6 +18,7 @@
  *     --status [--json]                 situação da configuração
  *     --descobrir [--rede] [--json]     lista as impressoras deste computador
  *     --imprimir-teste --impressora=NOME [--linguagem=EPL] [--lote=N [--um-a-um]] [--json]
+ *     --testar-cifra [--json]           confere se este Windows grava a configuração cifrada
  *     --migrar [--de=PASTA] [--json]    importa a configuração antiga
  *     --trocar-chave --key=UUID [--json] [--resultado=ARQUIVO]  ativa com outra chave (administrador)
  *     --reset                           remove a configuração
@@ -40,6 +41,7 @@ const FLAG_ACTIVATE = tem('--activate', '-a');
 const FLAG_TROCAR_CHAVE = tem('--trocar-chave', '--somente-ativar');
 const FLAG_DESCOBRIR = tem('--descobrir');
 const FLAG_IMPRIMIR_TESTE = tem('--imprimir-teste');
+const FLAG_TESTAR_CIFRA = tem('--testar-cifra');
 const NOME_IMPRESSORA = valor('--impressora=');
 const LINGUAGEM = valor('--linguagem=');
 const FLAG_REDE = tem('--rede');
@@ -138,6 +140,7 @@ async function main() {
   if (FLAG_UNINSTALL_SERVICE) { await require('./service-install').desinstalarServico(); return sair(0); }
   if (FLAG_DESCOBRIR) { return sair(await executarDescoberta()); }
   if (FLAG_IMPRIMIR_TESTE) { return sair(await executarImpressaoTeste()); }
+  if (FLAG_TESTAR_CIFRA) { return sair(executarTesteCifra()); }
   if (FLAG_TROCAR_CHAVE) { return sair(await executarTrocaDeChave()); }
 
   await iniciarModoAgente();
@@ -350,8 +353,8 @@ function acoesApi() {
       try {
         const r = await ativarAgent(chave);
         if (!r.success) {
-          logger.warn(`Ativação recusada: ${r.code}`);
-          return { ok: false, status: r.code === 'NETWORK_ERROR' ? 503 : 400, codigo: r.code, mensagem: mensagemAtivacao(r.code, r.error) };
+          logger.warn(`Ativação recusada: ${r.code}${r.error ? ` — ${r.error}` : ''}`);
+          return { ok: false, status: r.code === 'NETWORK_ERROR' ? 503 : 400, codigo: r.code, mensagem: mensagemAtivacao(r.code, r.error, r.detalhe) };
         }
         recarregarConfig();
         proxy.limparCache();
@@ -439,7 +442,7 @@ async function ativarPeloTerminal() {
   console.log('\n  Conectando ao WMS...');
   const r = await ativarAgent(chave);
   if (!r.success) {
-    console.error(`\n  Falha na ativação: ${mensagemAtivacao(r.code, r.error)}\n`);
+    console.error(`\n  Falha na ativação: ${mensagemAtivacao(r.code, r.error, r.detalhe)}\n`);
     return false;
   }
 
@@ -467,7 +470,7 @@ async function executarTrocaDeChave() {
 
   const r = await ativarAgent(FLAG_KEY);
   if (!r.success) {
-    const saida = { ok: false, codigo: r.code, mensagem: mensagemAtivacao(r.code, r.error) };
+    const saida = { ok: false, codigo: r.code, mensagem: mensagemAtivacao(r.code, r.error, r.detalhe) };
     gravarResultado(saida);
     FLAG_JSON ? imprimirJson(saida) : console.error(`\n  ${saida.mensagem}\n`);
     return 1;
@@ -530,6 +533,19 @@ async function executarDescoberta() {
     FLAG_JSON ? imprimirJson({ ok: false, mensagem: err.message }) : console.error(`\n  Busca falhou: ${err.message}\n`);
     return 1;
   }
+}
+
+/** Confere a cifra da configuração (DPAPI) sem ativar nem mudar nada. */
+function executarTesteCifra() {
+  const r = require('./config-store').testarCifra();
+  if (FLAG_JSON) {
+    imprimirJson(r);
+  } else if (r.ok) {
+    console.log(`\n  A configuração pode ser gravada cifrada neste computador (por ${r.caminho}).\n`);
+  } else {
+    console.error(`\n  Este computador não conseguiu cifrar a configuração: ${r.mensagem}\n`);
+  }
+  return r.ok ? 0 : 1;
 }
 
 /**
@@ -627,6 +643,19 @@ async function shutdown(sinal) {
  * Devolve false se a pessoa recusar ou o Windows não permitir.
  */
 async function relancarComoAdministrador() {
+  const ajudante = require('./ajudante');
+  if (ajudante.disponivel()) {
+    const r = await ajudante.executar(
+      ['elevar', '--exe', process.execPath, '--pasta', path.dirname(process.execPath), '--sem-esperar'],
+      { timeout: 120000 }
+    );
+    if (r.ok && r.stdout.startsWith('SAIDA:')) return true;
+    if (r.stdout === 'CANCELADO') {
+      logger.warn('Elevação recusada pela pessoa');
+      return false;
+    }
+    logger.warn(`Elevação pelo ${ajudante.NOME} falhou: ${r.stdout || r.erro} — tentando pelo PowerShell`);
+  }
   const { executar } = require('./powershell');
   const r = await executar(
     "$ErrorActionPreference = 'Stop'\nStart-Process -FilePath $env:LT_EXE -WorkingDirectory $env:LT_DIR -Verb RunAs",
@@ -736,12 +765,13 @@ function exibirAjuda() {
     --descobrir [--rede]      Lista as impressoras deste computador
     --imprimir-teste --impressora=NOME [--linguagem=ZPL|EPL|TSPL] [--lote=N [--um-a-um]]
                               Imprime a etiqueta de teste sem passar pelo WMS
+    --testar-cifra            Confere se este Windows grava a configuração cifrada
     --migrar [--de=PASTA]     Importa a configuração da versão 1.0.0/1.1.0
     --status, -s              Mostra a situação da configuração
     --reset                   Remove a configuração
     --install-service         Instala o serviço do Windows (administrador)
     --uninstall-service       Remove o serviço do Windows (administrador)
-    --json                    Saída em JSON (status, descobrir, imprimir-teste, migrar, trocar-chave)
+    --json                    Saída em JSON (status, descobrir, imprimir-teste, testar-cifra, migrar, trocar-chave)
     --help, -h                Mostra esta ajuda
 `);
 }

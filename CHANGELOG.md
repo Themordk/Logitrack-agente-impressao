@@ -1,5 +1,32 @@
 # CORE LogiTrack - Agente de impressão — Changelog
 
+## 1.2.2 — 2026-12-28 (Windows sem PowerShell)
+
+### Correções
+- **Ativação em Windows sem PowerShell:** em versões "Lite" do Windows 10, que
+  removem o PowerShell, a chave era aceita e a configuração não era gravada
+  ("A chave foi aceita, mas a configuração não pôde ser gravada"). Abrir como
+  administrador não resolvia, porque quem grava é o serviço.
+- **`lt-ajudante.exe`:** programa pequeno do agente (Rust, sem dependências,
+  instalado em `servico\`) que chama o Windows direto para cifrar a configuração
+  (DPAPI da máquina, compatível com o arquivo da 1.2.1), imprimir RAW pelo
+  spooler (uma etiqueta ou a leva), listar as impressoras e portas TCP/IP e pedir
+  administrador. O PowerShell continua só como reserva; a leva nunca é reenviada
+  pela reserva depois de o ajudante confirmar alguma etiqueta.
+- Sem PowerShell, a verificação de impressoras locais e compartilhadas também
+  deixava todas como offline; agora usa a lista do ajudante.
+
+### Mudanças
+- O erro de gravação da configuração diz o que falhou em cada caminho e vai para
+  o log; a mensagem não manda mais "tentar como administrador". A mesma chave
+  pode ser usada de novo.
+- Cifra com 30 s de prazo e uma segunda tentativa pelo PowerShell quando ele
+  existe mas falhou (primeiro uso lento).
+- `--testar-cifra [--json]` confere a gravação cifrada sem ativar nada.
+- CI: o ajudante é conferido contra o PowerShell (DPAPI nos dois sentidos,
+  lista igual ao Get-Printer, spooler e UAC) e o executável é testado com o
+  PowerShell desligado.
+
 ## 1.2.1 — 2026-12-21 (volume: ondas grandes)
 
 ### Mudanças

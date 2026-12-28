@@ -66,11 +66,12 @@ Add-Printer -Name $nomeIp -DriverName $driver -PortName $portaIp
 try {
   $l = Ajudante @('listar-impressoras')
   if ($l.Codigo -ne 0) { throw "listar-impressoras falhou: $($l.Erro)" }
-  $lista = @([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l.Saida)) | ConvertFrom-Json)
+  # No PowerShell 5.1 o ConvertFrom-Json devolve a lista como um objeto só: desembrulha.
+  $lista = @([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l.Saida)) | ConvertFrom-Json | ForEach-Object { $_ })
   $nomesAjudante = @($lista | ForEach-Object { $_.nome } | Sort-Object)
   $nomesPs = @(Get-Printer | ForEach-Object { $_.Name } | Sort-Object)
   if (Compare-Object $nomesAjudante $nomesPs) { throw "listas diferentes: ajudante [$($nomesAjudante -join '; ')] × Get-Printer [$($nomesPs -join '; ')]" }
-  $item = $lista | Where-Object { $_.nome -eq $nomeIp }
+  $item = @($lista | Where-Object { $_.nome -eq $nomeIp })[0]
   if ($item.hostPorta -ne $ip -or $item.numeroPorta -ne 9101 -or $item.porta -ne $portaIp -or $item.tipo -ne 'Local') {
     throw "porta TCP/IP lida errado: $($item | ConvertTo-Json -Compress)"
   }

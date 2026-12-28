@@ -12,6 +12,9 @@ const path = require('path');
 
 process.env.LT_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'lt-raw-'));
 process.env.LOG_LEVEL = 'error';
+// Estes testes são do caminho pelo PowerShell (reserva); o lt-ajudante.exe
+// tem os seus em test/ajudante.test.js.
+process.env.LT_SEM_AJUDANTE = '1';
 
 const chamadas = [];
 const chamadasLote = [];
